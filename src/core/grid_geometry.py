@@ -570,7 +570,7 @@ class HarmonicGridGeometry:
                     deficit_eligible = [i for i in eligible if (grid[i].get("target_risk_dollar", 0.0) - grid[i]["contracts"] * grid[i]["k_i"]) >= (grid[i]["k_i"] * step_q * 0.5)]
                     if not deficit_eligible:
                         break
-                    best_idx = max(deficit_eligible, key=lambda i: (grid[i].get("target_risk_dollar", 0.0) - grid[i]["contracts"] * grid[i]["k_i"]))
+                    best_idx = max(deficit_eligible, key=lambda i: ((grid[i].get("target_risk_dollar", 0.0) - grid[i]["contracts"] * grid[i]["k_i"]), -abs(8 - i)))
                 else:
                     best_idx = min(eligible, key=lambda i: grid[i]["k_i"])
                 grid[best_idx]["contracts"] = round(grid[best_idx]["contracts"] + step_q, 2)
