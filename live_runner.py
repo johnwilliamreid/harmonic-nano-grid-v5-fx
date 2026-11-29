@@ -25,14 +25,14 @@ from src.core.data_store import DataStore
 
 load_dotenv()
 
-def get_live_remaining_risk(grid_dict, instrument="MNQ", directive=None):
-    """Calculates single-side directional remaining catastrophic risk directly from rung definitions."""
+def get_live_remaining_risk(grid_dict, instrument="EURUSD", directive=None, mt_state=None):
+    """Calculates single-side directional remaining catastrophic risk (0.01 fractional decay-aware)."""
     if not grid_dict:
         return {"long": 0.0, "short": 0.0, "max": 0.0}
     long_rem = 0.0
     short_rem = 0.0
-    
-    # If directive disarms a side, honor it immediately
+    mt_st = mt_state or {}
+
     disarm_longs = (directive == "DISARM_LONGS")
     disarm_shorts = (directive == "DISARM_SHORTS")
 
@@ -40,29 +40,40 @@ def get_live_remaining_risk(grid_dict, instrument="MNQ", directive=None):
         side = r.get("side")
         if side not in ("LONG", "SHORT"):
             continue
-        if side == "LONG" and disarm_longs:
-            continue
-        if side == "SHORT" and disarm_shorts:
-            continue
 
-        contracts = r.get("contracts", 0)
+        contracts = float(r.get("contracts", 0) or 0.0)
         cap = r.get("cap", 4)
         rots = r.get("rotations", 0)
         status = str(r.get("status", "")).upper()
-        
-        if "DISARM" in status or "INVALID" in status or contracts <= 0:
+        unit_k = float(r.get("k_i") or r.get("unit_risk") or (r.get("risk_dollar", 0.0) / contracts if contracts > 0 else 0.0))
+        open_pos = abs(float(r.get("open_position", 0) or r.get("position", 0) or 0.0))
+        if open_pos == 0 and status == "FILLED_IN_POSITION":
+            open_pos = abs(float(r.get("fill_qty") or contracts))
+
+        if open_pos > 0:
+            rung_risk = open_pos * unit_k
+            if side == "LONG": long_rem += rung_risk
+            else: short_rem += rung_risk
             continue
 
-        open_pos = abs(r.get("open_position", 0) or r.get("position", 0))
-        is_exhausted = (cap > 0 and rots >= cap) or ("EXHAUST" in status) or ("EXIT_ONLY" in status)
+        if (side == "LONG" and (disarm_longs or mt_st.get("LONG") == "MT_FAIL")) or (side == "SHORT" and (disarm_shorts or mt_st.get("SHORT") == "MT_FAIL")):
+            continue
+        if "DISARM" in status or "INVALID" in status or "MT_FAIL" in status or "STOPPED" in status:
+            continue
 
-        # Use explicitly stored risk_dollar if open_pos is 0 and not exhausted
-        if open_pos == 0 and not is_exhausted and "risk_dollar" in r and r["risk_dollar"] > 0:
-            rung_risk = float(r["risk_dollar"])
+        is_exhausted = (cap <= 0) or (rots >= cap) or ("EXHAUST" in status) or ("EXIT_ONLY" in status)
+        if is_exhausted:
+            continue
+
+        sched = r.get("rot_risk_schedule") or []
+        r_budget = float(r.get("r_side_budget") or 0.0)
+        if sched and r_budget > 0 and rots < len(sched) and unit_k > 0:
+            sched_lots = round(int(((r_budget * float(sched[rots])) / unit_k) * 100.0) / 100.0, 2)
+            rung_risk = sched_lots * unit_k
+        elif contracts > 0:
+            rung_risk = float(r["risk_dollar"]) if ("risk_dollar" in r and r["risk_dollar"] > 0) else (contracts * unit_k)
         else:
-            unit_k = float(r.get("unit_risk") or (r.get("risk_dollar", 0.0) / contracts if contracts > 0 else 0.0))
-            qty = open_pos if is_exhausted else max(contracts, open_pos)
-            rung_risk = qty * unit_k
+            rung_risk = 0.0
 
         if side == "LONG":
             long_rem += rung_risk
@@ -474,10 +485,155 @@ def run_live_session(args):
 
         return 0.0
 
+
+    TF_SECONDS_MAP = {"1m": 60, "4m": 240, "15m": 900, "1H": 3600, "1h": 3600, "1hr": 3600, "4H": 14400, "4h": 14400}
+
+    def trigger_side_mt_fail(side: str, reason: str, trig_px: float, mt_px: float):
+        side_u = side.upper()
+        cur_st = state.setdefault("mt_state", {"LONG": "FRESH", "SHORT": "FRESH"}).get(side_u, "FRESH")
+        if cur_st == "MT_FAIL":
+            return
+        state["mt_state"][side_u] = "MT_FAIL"
+        try:
+            data_engine.record_state_transition(
+                session_uid=state.get("session_uid") or getattr(data_engine, "session_uid", None),
+                instrument=args.instrument,
+                side=side_u,
+                old_state=cur_st,
+                new_state="MT_FAIL",
+                reason=reason,
+                trigger_price=trig_px,
+                mt_price=mt_px,
+            )
+        except Exception as e:
+            print(f"[MT_FAIL] ⚠️ SQLite persistence error: {e}")
+
+        canceled_cnt = 0
+        for idx, r in grid_by_idx.items():
+            if r.get("side") != side_u:
+                continue
+            r["cap"] = 0
+            # Cancel ONLY unfilled working entry orders; never touch open positions or native cTrader TP/SL brackets!
+            if r.get("status") != "FILLED_IN_POSITION":
+                if r.get("entry_boid"):
+                    try:
+                        if broker:
+                            broker.cancel_order(r["entry_boid"])
+                        elif fleet_dispatcher:
+                            for _a in fleet_dispatcher.accounts.values():
+                                _a["adapter"].cancel_order(r["entry_boid"])
+                        canceled_cnt += 1
+                    except Exception as ce:
+                        print(f"[MT_FAIL] ⚠️ Cancel entry order error L{idx}: {ce}")
+                r["entry_boid"] = None
+                if r.get("status") not in ("STOPPED_OUT", "INVALIDATED"):
+                    r["status"] = "MT_FAIL_LOCKED"
+
+        print(f"🚨 [MT_FAIL LOCKOUT] {args.instrument} {args.tf} {reason} beyond {side_u} MT ({mt_px:.5f}) — canceled {canceled_cnt} unfilled entries, open brackets preserved.")
+        if bridge:
+            try:
+                bridge.send(
+                    f"🚨 <b>[MT_FAIL LOCKOUT] {args.instrument} ({args.tf})</b>\n"
+                    f"• Reason: <code>{reason}</code> @ <code>{trig_px:.5f}</code> beyond <b>{side_u} MT</b> (<code>{mt_px:.5f}</code>)\n"
+                    f"• Action: Canceled <b>{canceled_cnt}</b> unfilled {side_u} entry limits; open positions & native TP/SL brackets preserved; opposing side live."
+                )
+            except Exception:
+                pass
+
+    def evaluate_mt_state_machine(live_px: float, now: float):
+        if live_px <= 0 or not geom or geom.s_step <= 0:
+            return
+        prof_name = str(state.get("active_profile_name") or "")
+        if not state.get("enable_mt_guard", ("Unified Core" in prof_name or "OPTION_M4_UNIFIED" in prof_name)):
+            return
+
+        sample_r = next(iter(grid_by_idx.values()), {})
+        d_mt = float(sample_r.get("d_mt_exact") or ((args.brk_low_front + args.brk_low_back) / 2.0 if (args.brk_low_front and args.brk_low_back) else (geom.range_low + 3.0 * geom.s_step)))
+        s_mt = float(sample_r.get("s_mt_exact") or ((args.brk_high_front + args.brk_high_back) / 2.0 if (args.brk_high_front and args.brk_high_back) else (geom.range_high - 3.0 * geom.s_step)))
+
+        bar_sec = TF_SECONDS_MAP.get(str(args.tf), 900)
+        b_id = int(now // bar_sec)
+        cur_bar = state.get("_tf_bar")
+        if cur_bar is None or cur_bar["b_id"] != b_id:
+            if cur_bar is not None:
+                bar_close = float(cur_bar["close"])
+                if bar_close < d_mt:
+                    trigger_side_mt_fail("LONG", "BODY_CLOSE_MT_FAIL", bar_close, d_mt)
+                elif cur_bar.get("touched_d_mt") and bar_close >= d_mt and state.get("mt_state", {}).get("LONG") == "FRESH":
+                    state["mt_state"]["LONG"] = "MT_HELD"
+                    data_engine.record_state_transition(state.get("session_uid"), args.instrument, "LONG", "FRESH", "MT_HELD", "BODY_CLOSE_MT_HELD", bar_close, d_mt)
+                if bar_close > s_mt:
+                    trigger_side_mt_fail("SHORT", "BODY_CLOSE_MT_FAIL", bar_close, s_mt)
+                elif cur_bar.get("touched_s_mt") and bar_close <= s_mt and state.get("mt_state", {}).get("SHORT") == "FRESH":
+                    state["mt_state"]["SHORT"] = "MT_HELD"
+                    data_engine.record_state_transition(state.get("session_uid"), args.instrument, "SHORT", "FRESH", "MT_HELD", "BODY_CLOSE_MT_HELD", bar_close, s_mt)
+            cur_bar = {"b_id": b_id, "open": live_px, "high": live_px, "low": live_px, "close": live_px, "touched_d_mt": False, "touched_s_mt": False}
+            state["_tf_bar"] = cur_bar
+        else:
+            cur_bar["high"] = max(cur_bar["high"], live_px)
+            cur_bar["low"] = min(cur_bar["low"], live_px)
+            cur_bar["close"] = live_px
+
+        if abs(live_px - d_mt) <= (0.15 * geom.s_step):
+            cur_bar["touched_d_mt"] = True
+        if abs(live_px - s_mt) <= (0.15 * geom.s_step):
+            cur_bar["touched_s_mt"] = True
+
+        hard_buf = 0.50 * geom.s_step
+        if live_px < (d_mt - hard_buf):
+            trigger_side_mt_fail("LONG", "INTRABAR_MT_FAIL", live_px, d_mt)
+        if live_px > (s_mt + hard_buf):
+            trigger_side_mt_fail("SHORT", "INTRABAR_MT_FAIL", live_px, s_mt)
+
+        if state.get("m5_trailing_dd", False):
+            if state.get("mt_state", {}).get("LONG") == "MT_HELD":
+                for idx in (2, 3):
+                    rr = grid_by_idx.get(idx)
+                    if rr and rr.get("cap", 0) > 0:
+                        rr["cap"] = 0
+                        if rr.get("entry_boid") and rr.get("status") != "FILLED_IN_POSITION":
+                            try:
+                                if broker: broker.cancel_order(rr["entry_boid"])
+                                elif fleet_dispatcher:
+                                    for _a in fleet_dispatcher.accounts.values():
+                                        _a["adapter"].cancel_order(rr["entry_boid"])
+                            except Exception: pass
+                            rr["entry_boid"] = None
+                            rr["status"] = "MT_HELD_PRUNED"
+            if state.get("mt_state", {}).get("SHORT") == "MT_HELD":
+                for idx in (13, 14):
+                    rr = grid_by_idx.get(idx)
+                    if rr and rr.get("cap", 0) > 0:
+                        rr["cap"] = 0
+                        if rr.get("entry_boid") and rr.get("status") != "FILLED_IN_POSITION":
+                            try:
+                                if broker: broker.cancel_order(rr["entry_boid"])
+                                elif fleet_dispatcher:
+                                    for _a in fleet_dispatcher.accounts.values():
+                                        _a["adapter"].cancel_order(rr["entry_boid"])
+                            except Exception: pass
+                            rr["entry_boid"] = None
+                            rr["status"] = "MT_HELD_PRUNED"
+
+    def compute_live_side_committed_risk(side: str) -> float:
+        """Sum of open position risk + currently resting working entry order risk on a side."""
+        total = 0.0
+        for r in grid_by_idx.values():
+            if r.get("side") != side:
+                continue
+            unit_k = float(r.get("k_i") or r.get("unit_risk") or 0.0)
+            if r.get("status") == "FILLED_IN_POSITION":
+                qty = abs(float(r.get("fill_qty") or r.get("contracts", 0) or 0.0))
+                total += qty * unit_k
+            elif r.get("status") == "WORKING" and r.get("entry_boid"):
+                qty = abs(float(r.get("contracts", 0) or 0.0))
+                total += qty * unit_k
+        return total
+
     def is_order_strictly_passive(side: str, price: float, market_price: float) -> bool:
         if market_price <= 0:
             return False
-        sym = str(args.instrument or "").upper()
+        sym = str(state.get("instrument") or args.instrument or "").upper()
         tick = float(TICK_SIZES.get(sym, 0.001 if "JPY" in sym else (0.01 if ("XAU" in sym or "XAG" in sym or "US" in sym) else 0.00001)))
         buf = 2.0 * tick
         if side.upper() in ("LONG", "BUY"):
@@ -490,7 +646,7 @@ def run_live_session(args):
         nonlocal active_profile, grid_dict, grid_by_idx
 
         current_name = state.get("active_profile_name")
-        if not force and opt_key in ("SNAPPED", "LEAN_2_RUNG", "OPTION_A", "OPTION_B", "OPTION_C", "OPTION_D", "OPTION_E", "OPTION_F_TREND_BREAKER", "OPTION_H_MT_SPAN", "OPTION_I_QUARTILE_BOX"):
+        if not force and opt_key in ("OPTION_M4_UNIFIED", "SNAPPED", "LEAN_2_RUNG", "OPTION_A", "OPTION_B", "OPTION_C", "OPTION_D", "OPTION_E", "OPTION_F_TREND_BREAKER", "OPTION_H_MT_SPAN", "OPTION_I_QUARTILE_BOX"):
             if current_name and (opt_key in current_name or (opt_key == "SNAPPED" and "Mitigation Priority" in current_name)):
                 print(f"[RE-ARM GUARD] Grid already armed with {current_name}. Skipping redundant order cycling.")
                 return True
@@ -523,6 +679,7 @@ def run_live_session(args):
             active_discount_rungs=opt["discount_rungs"],
             active_premium_rungs=opt["premium_rungs"],
             target_mapping=opt.get("target_mapping"),
+            profile_key=opt_key,
             brk_low_back=b_lb or cur_low,
             brk_low_front=b_lf,
             brk_low_poc=args.brk_low_poc,
@@ -604,6 +761,7 @@ def run_live_session(args):
                         r["status"] = "STANDBY"
                         r["contracts"] = 0
 
+                data_engine.stop_shadow_tracking("DISARMED")
                 print("✅ [EMERGENCY FLATTEN] Complete. Engine is disarmed in STANDBY mode.")
                 return
 
@@ -713,7 +871,11 @@ def run_live_session(args):
             print(f"⚡ [DASHBOARD ARM] Grid PRE-ARMED in STANDBY with posture={posture}. Awaiting Deploy.")
             try:
                 s_uid = f"SESSION_{args.instrument}_{int(time.time())}"
-                _adv_meta = data.get("advisory") if isinstance(data, dict) else None
+                state["session_uid"] = s_uid
+                state["instrument"] = args.instrument
+                state["mt_state"] = {"LONG": "FRESH", "SHORT": "FRESH"}
+                staged_prop = getattr(dashboard, "_TELEMETRY", {}).get("staged_proposal") or {}
+                _adv_meta = (data.get("advisory") if isinstance(data, dict) else None) or staged_prop.get("advisory") or {}
                 data_engine.start_session(
                     session_uid=s_uid,
                     geom=geom,
@@ -786,6 +948,7 @@ def run_live_session(args):
             if hasattr(dashboard, "_TELEMETRY"):
                 dashboard._TELEMETRY["lifecycle"]["status"] = "FLATTENED_DISARMED"
                 dashboard._TELEMETRY["lifecycle"]["show_expiry_modal"] = False
+            data_engine.stop_shadow_tracking("FLATTENED_DISARMED")
             if bridge:
                 bridge.send("🚨 <b>Session Flattened & Disarmed</b> by user command.")
 
@@ -1262,6 +1425,8 @@ def run_live_session(args):
                                     contracts=fill_qty
                                 )
                                 try:
+                                    if not getattr(data_engine, "session_uid", None) and state.get("session_uid"):
+                                        data_engine.session_uid = state["session_uid"]
                                     data_engine.record_cycle_entry(
                                         cycle_id=cycle_id,
                                         rung_idx=idx,
@@ -1323,6 +1488,12 @@ def run_live_session(args):
                                     except Exception as e:
                                         pass
                                 r["fill_price"] = None
+                                if idx in (3, 13) and state.get("mt_state", {}).get(r["side"]) == "FRESH":
+                                    state["mt_state"][r["side"]] = "MT_HELD"
+                                    try:
+                                        data_engine.record_state_transition(state.get("session_uid"), args.instrument, r["side"], "FRESH", "MT_HELD", "HARVEST_BOUNCE_MT_HELD", fill_px, r["price"])
+                                    except Exception:
+                                        pass
 
                                 print(f"🏆 [HARVEST COMPLETE] L{idx} harvested at {fill_px:.2f}! Total rotations: {r['rotations']}/{r['cap']}")
                                 rem_summary = get_live_remaining_risk_summary(grid_by_idx)
@@ -1416,10 +1587,28 @@ def run_live_session(args):
                 current_posture = state.get("posture", "DIRECTIVE")
 
                 for idx, r in grid_by_idx.items():
-                    if r["cap"] == 0 or r["contracts"] == 0 or r["rotations"] >= r["cap"]:
+                    side_u = str(r.get("side", "")).upper()
+                    if state.get("mt_state", {}).get(side_u) == "MT_FAIL":
+                        r["cap"] = 0
+                        if r["status"] not in ("FILLED_IN_POSITION", "STOPPED_OUT", "INVALIDATED"):
+                            r["status"] = "MT_FAIL_LOCKED"
                         continue
 
-                    if r["status"] in ("FILLED_IN_POSITION", "STOPPED_OUT", "INVALIDATED", "WORKING"):
+                    # Dynamic non-increasing rotation schedule sizing (0.01 fractional lots)
+                    sched = r.get("rot_risk_schedule") or []
+                    rots_done = int(r.get("rotations", 0))
+                    if sched and r.get("cap", 0) > 0 and rots_done < len(sched):
+                        unit_k = float(r.get("k_i") or r.get("unit_risk") or 0.0)
+                        r_bud = float(r.get("r_side_budget") or args.risk)
+                        if unit_k > 0 and r_bud > 0:
+                            sched_lots = round(int(((r_bud * float(sched[rots_done])) / unit_k) * 100.0) / 100.0, 2)
+                            r["contracts"] = sched_lots
+                            r["risk_dollar"] = round(sched_lots * unit_k, 2)
+
+                    if r["cap"] == 0 or float(r.get("contracts", 0) or 0.0) < 0.01 or rots_done >= r["cap"]:
+                        continue
+
+                    if r["status"] in ("FILLED_IN_POSITION", "STOPPED_OUT", "INVALIDATED", "WORKING", "MT_FAIL_LOCKED"):
                         continue
 
                     # Posture and directive rules
@@ -1443,6 +1632,19 @@ def run_live_session(args):
                     is_passive = is_order_strictly_passive(r["side"], r["price"], current_market_px)
 
                     if is_passive:
+                        # Mandatory Live Hard Risk-Cap Invariant: sum(open + resting + new) <= 1.000 * r_side_budget
+                        unit_k = float(r.get("k_i") or r.get("unit_risk") or 0.0)
+                        r_bud = float(r.get("r_side_budget") or args.risk)
+                        committed = compute_live_side_committed_risk(side_u)
+                        rem_cap = (r_bud * 1.001) - committed
+                        if unit_k > 0 and (float(r["contracts"]) * unit_k) > rem_cap:
+                            max_fit_lots = round(int((rem_cap / unit_k) * 100.0) / 100.0, 2)
+                            if max_fit_lots < 0.01:
+                                r["status"] = "RISK_CAP_GATED"
+                                continue
+                            r["contracts"] = max_fit_lots
+                            r["risk_dollar"] = round(max_fit_lots * unit_k, 2)
+
                         oid = f"GRID_{args.instrument}_L{r['index']}_{int(now)}"
                         order_side = "BUY" if r["side"].upper() in ("LONG", "BUY") else "SELL"
                         entry_intent = OrderIntent(
@@ -1497,10 +1699,20 @@ def run_live_session(args):
             bias_data["k"] = bias_calc.TIMEFRAME_DECAY.get(args.tf, 0.00025)
 
             if (live_px or 0.0) > 0:
+                is_container_active = state.get("status") in ("ARMED_STANDBY", "ACTIVE_QUOTING", "HARVEST_ONLY_FREEZE", "EXTENDED_KEEP_OPEN")
+                if is_container_active and (now - state.get("last_bias_eval_log_ts", 0.0)) >= 60.0:
+                    state["last_bias_eval_log_ts"] = now
+                    try:
+                        data_engine.log_bias_evaluation(getattr(data_engine, "session_uid", None), live_px, bias_data)
+                        data_engine.resolve_bias_evaluations(live_px, geom=geom, mult=mult)
+                    except Exception:
+                        pass
+                if state.get("status") in ("ACTIVE_QUOTING", "HARVEST_ONLY_FREEZE", "EXTENDED_KEEP_OPEN"):
+                    evaluate_mt_state_machine(live_px, now)
                 try:
-                    data_engine.track_virtual_rung_touches(live_px, now, geom, args.instrument)
+                    data_engine.track_virtual_rung_touches(live_px, now, geom, args.instrument, is_active=is_container_active)
                     data_engine.on_market_tick(live_px, now)
-                except Exception as e:
+                except Exception:
                     pass
 
             update_telemetry({
@@ -1531,7 +1743,9 @@ def run_live_session(args):
                     "regime": bias_data.get("regime", "NEUTRAL_EQUILIBRIUM"),
                     "directive": bias_data.get("directive", "TWO_SIDED_BALANCED"),
                 },
-                "remaining_risk": get_live_remaining_risk(grid_by_idx, args.instrument),
+                "session_uid": getattr(data_engine, "session_uid", None),
+                "mt_state": state.get("mt_state", {"LONG": "FRESH", "SHORT": "FRESH"}),
+                "remaining_risk": get_live_remaining_risk(grid_by_idx, args.instrument, directive=bias_data.get("directive"), mt_state=state.get("mt_state")),
                 "lifecycle": {
                     "tf": args.tf,
                     "status": state["status"],

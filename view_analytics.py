@@ -91,6 +91,7 @@ def render_report():
                 ROUND(COALESCE(SUM(c.net_pnl), 0.0), 2) AS net_pnl
             FROM analytics_sessions s
             LEFT JOIN level_cycles c ON c.session_uid = s.session_uid AND c.exit_type IS NOT NULL
+            WHERE COALESCE(s.status, 'ACTIVE') != 'SUPERSEDED_EMPTY'
             GROUP BY COALESCE(s.advisory_tier, 'UNSCORED')
             ORDER BY
                 CASE COALESCE(s.advisory_tier, 'UNSCORED')

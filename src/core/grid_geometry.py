@@ -116,13 +116,13 @@ class HarmonicGridGeometry:
 
         if width_L <= 0:
             regime = "UNDEFINED"
-            fit = "OPTION_A"
+            fit = "OPTION_M4_UNIFIED"
         elif width_L < 3.0:
             regime = "NARROW"
-            fit = "OPTION_C"
-        elif width_L <= 5.0:
+            fit = "OPTION_I_QUARTILE_BOX"
+        elif width_L <= 5.5:
             regime = "NORMAL"
-            fit = "OPTION_A"
+            fit = "OPTION_M4_UNIFIED"
         else:
             regime = "WIDE"
             fit = "OPTION_B"
@@ -231,6 +231,19 @@ class HarmonicGridGeometry:
                 'target_mapping': active_entries,
                 'default_cap': 1
             }
+    M4_UNIFIED_SCHEDULES = {
+        2: [0.10, 0.10],
+        3: [0.30, 0.30, 0.225],
+        4: [0.40, 0.40, 0.30, 0.20],
+        5: [0.10, 0.10],
+        6: [0.10, 0.10],
+        10: [0.10, 0.10],
+        11: [0.10, 0.10],
+        12: [0.40, 0.40, 0.30, 0.20],
+        13: [0.30, 0.30, 0.225],
+        14: [0.10, 0.10],
+    }
+
     def generate_grid(
         self,
         active_discount_rungs: List[int],
@@ -241,7 +254,8 @@ class HarmonicGridGeometry:
         brk_high_front: Optional[float] = None,
         brk_high_back: Optional[float] = None,
         brk_high_poc: Optional[float] = None,
-        target_mapping: Optional[Dict[int, Any]] = None
+        target_mapping: Optional[Dict[int, Any]] = None,
+        profile_key: Optional[str] = None
     ) -> Dict[int, Dict[str, Any]]:
         raw_prices = [round_to_tick(self.range_low + i * self.s_step, self.tick_size) for i in range(17)]
         max_snap_dist = 0.60 * self.s_step
@@ -269,79 +283,105 @@ class HarmonicGridGeometry:
         snap_roles[12] = "PREM_QUARTILE_ANCHOR (0.7500)"
         snap_reason[12] = "Harmonic Octave Quartile (75%)"
 
+        is_m4 = (str(profile_key or "").upper() == "OPTION_M4_UNIFIED")
+        d_mt_exact = raw_prices[3]
+        s_mt_exact = raw_prices[13]
+
         # 3. Demand Breaker Snapping & Dynamic Outer Sweep
         if brk_low_front is not None and brk_low_back is not None:
             f_low = max(float(brk_low_front), float(brk_low_back))
             b_low = min(float(brk_low_front), float(brk_low_back))
-            mt_low = b_low + 0.5 * (f_low - b_low)
+            mt_low = (f_low + b_low) / 2.0
+            d_mt_exact = mt_low
+            wl_d = abs(f_low - b_low) / self.s_step if self.s_step > 0 else 0.0
 
-            d_front_idx = max(1, min(7, int(round((f_low - self.range_low) / self.s_step))))
-            d_mt_idx = max(1, min(d_front_idx - 1, int(round((mt_low - self.range_low) / self.s_step))))
+            if is_m4:
+                if 3.0 <= wl_d <= 5.5:
+                    leash = 0.50 * self.s_step
+                    cand_mt3 = min(raw_prices[3] + leash, max(raw_prices[3] - leash, mt_low))
+                    prices[3] = round_entry(cand_mt3, "LONG", self.tick_size)
+                    snap_reason[3] = "M4 Leash MT (0.50 step)"
+                    cand_f5 = min(raw_prices[5] + leash, max(raw_prices[5] - leash, f_low))
+                    if cand_f5 < raw_prices[8] - self.tick_size:
+                        prices[5] = round_entry(cand_f5, "LONG", self.tick_size)
+                        snap_reason[5] = "M4 Leash Front (0.50 step)"
+                snap_roles[3] = "BREAKER_MT"
+                snap_roles[5] = "BREAKER_FRONT"
+                snap_roles[2] = "SWEEP_WICK"
+            else:
+                d_front_idx = max(1, min(7, int(round((f_low - self.range_low) / self.s_step))))
+                d_mt_idx = max(1, min(d_front_idx - 1, int(round((mt_low - self.range_low) / self.s_step))))
 
-            # Breaker Front (Exact Actual, capped at L8 Equilibrium in 2-sided mode)
-            cand_f = f_low if target_mapping else min(raw_prices[8] - self.tick_size, f_low)
-            prices[d_front_idx] = round_entry(cand_f, "LONG", self.tick_size)
-            snap_roles[d_front_idx] = "BREAKER_FRONT"
-            snap_reason[d_front_idx] = "Demand Breaker Front Edge (Exact)"
+                cand_f = f_low if target_mapping else min(raw_prices[8] - self.tick_size, f_low)
+                prices[d_front_idx] = round_entry(cand_f, "LONG", self.tick_size)
+                snap_roles[d_front_idx] = "BREAKER_FRONT"
+                snap_reason[d_front_idx] = "Demand Breaker Front Edge (Exact)"
 
-            # Breaker MT (Exact Actual, strictly deeper than Front by >= 1 tick)
-            cand_mt = min(prices[d_front_idx] - self.tick_size, mt_low)
-            prices[d_mt_idx] = round_entry(cand_mt, "LONG", self.tick_size)
-            snap_roles[d_mt_idx] = "BREAKER_MT"
-            snap_reason[d_mt_idx] = "Demand Breaker 50% MT"
+                cand_mt = min(prices[d_front_idx] - self.tick_size, mt_low)
+                prices[d_mt_idx] = round_entry(cand_mt, "LONG", self.tick_size)
+                snap_roles[d_mt_idx] = "BREAKER_MT"
+                snap_reason[d_mt_idx] = "Demand Breaker 50% MT"
 
-            # Intermediate rungs between MT and Front become BREAKER_ABSORPTION (unless it is L4 Quartile)
-            for r_mid in range(d_mt_idx + 1, d_front_idx):
-                if r_mid != 4:
-                    snap_roles[r_mid] = "BREAKER_ABSORPTION"
-                    snap_reason[r_mid] = "Breaker Absorption Core"
+                for r_mid in range(d_mt_idx + 1, d_front_idx):
+                    if r_mid != 4:
+                        snap_roles[r_mid] = "BREAKER_ABSORPTION"
+                        snap_reason[r_mid] = "Breaker Absorption Core"
 
-            # Sweep Wick: strictly outside the Breaker Mitigation line
-            sweep_idx_long = max(1, d_mt_idx - 1)
-            snap_roles[sweep_idx_long] = "SWEEP_WICK"
-            snap_reason[sweep_idx_long] = "Outer Mitigation Liquidity Sweep"
+                sweep_idx_long = max(1, d_mt_idx - 1)
+                snap_roles[sweep_idx_long] = "SWEEP_WICK"
+                snap_reason[sweep_idx_long] = "Outer Mitigation Liquidity Sweep"
 
-            # Levels deeper than sweep: generic external runway
-            for r_ext in range(1, sweep_idx_long):
-                snap_roles[r_ext] = "EXT_RUNWAY"
-                snap_reason[r_ext] = "External Buffer Runway"
+                for r_ext in range(1, sweep_idx_long):
+                    snap_roles[r_ext] = "EXT_RUNWAY"
+                    snap_reason[r_ext] = "External Buffer Runway"
 
         # 4. Supply Breaker Snapping & Dynamic Outer Sweep
         if brk_high_front is not None and brk_high_back is not None:
             f_high = min(float(brk_high_front), float(brk_high_back))
             b_high = max(float(brk_high_front), float(brk_high_back))
-            mt_high = f_high + 0.5 * (b_high - f_high)
+            mt_high = (f_high + b_high) / 2.0
+            s_mt_exact = mt_high
+            wl_s = abs(b_high - f_high) / self.s_step if self.s_step > 0 else 0.0
 
-            s_front_idx = max(9, min(15, int(round((f_high - self.range_low) / self.s_step))))
-            s_mt_idx = max(s_front_idx + 1, min(15, int(round((mt_high - self.range_low) / self.s_step))))
+            if is_m4:
+                if 3.0 <= wl_s <= 5.5:
+                    leash = 0.50 * self.s_step
+                    cand_mt13 = max(raw_prices[13] - leash, min(raw_prices[13] + leash, mt_high))
+                    prices[13] = round_entry(cand_mt13, "SHORT", self.tick_size)
+                    snap_reason[13] = "M4 Leash MT (0.50 step)"
+                    cand_f11 = max(raw_prices[11] - leash, min(raw_prices[11] + leash, f_high))
+                    if cand_f11 > raw_prices[8] + self.tick_size:
+                        prices[11] = round_entry(cand_f11, "SHORT", self.tick_size)
+                        snap_reason[11] = "M4 Leash Front (0.50 step)"
+                snap_roles[13] = "PREM_BREAKER_MT"
+                snap_roles[11] = "PREM_BREAKER_FRONT"
+                snap_roles[14] = "PREM_SWEEP_WICK"
+            else:
+                s_front_idx = max(9, min(15, int(round((f_high - self.range_low) / self.s_step))))
+                s_mt_idx = max(s_front_idx + 1, min(15, int(round((mt_high - self.range_low) / self.s_step))))
 
-            # Breaker Front (Exact Actual, floored at L8 Equilibrium in 2-sided mode)
-            cand_sf = f_high if target_mapping else max(raw_prices[8] + self.tick_size, f_high)
-            prices[s_front_idx] = round_entry(cand_sf, "SHORT", self.tick_size)
-            snap_roles[s_front_idx] = "PREM_BREAKER_FRONT"
-            snap_reason[s_front_idx] = "Supply Breaker Front Edge (Exact)"
+                cand_sf = f_high if target_mapping else max(raw_prices[8] + self.tick_size, f_high)
+                prices[s_front_idx] = round_entry(cand_sf, "SHORT", self.tick_size)
+                snap_roles[s_front_idx] = "PREM_BREAKER_FRONT"
+                snap_reason[s_front_idx] = "Supply Breaker Front Edge (Exact)"
 
-            # Breaker MT (Exact Actual, strictly higher than Front by >= 1 tick)
-            cand_smt = max(prices[s_front_idx] + self.tick_size, mt_high)
-            prices[s_mt_idx] = round_entry(cand_smt, "SHORT", self.tick_size)
-            snap_roles[s_mt_idx] = "PREM_BREAKER_MT"
-            snap_reason[s_mt_idx] = "Supply Breaker 50% MT"
+                cand_smt = max(prices[s_front_idx] + self.tick_size, mt_high)
+                prices[s_mt_idx] = round_entry(cand_smt, "SHORT", self.tick_size)
+                snap_roles[s_mt_idx] = "PREM_BREAKER_MT"
+                snap_reason[s_mt_idx] = "Supply Breaker 50% MT"
 
-            # Intermediate rungs between Front and MT become PREM_BREAKER_ABSORPTION (unless it is L12 Quartile)
-            for r_mid in range(s_front_idx + 1, s_mt_idx):
-                if r_mid != 12:
-                    snap_roles[r_mid] = "PREM_BREAKER_ABSORPTION"
-                    snap_reason[r_mid] = "Prem Breaker Absorption Core"
+                for r_mid in range(s_front_idx + 1, s_mt_idx):
+                    if r_mid != 12:
+                        snap_roles[r_mid] = "PREM_BREAKER_ABSORPTION"
+                        snap_reason[r_mid] = "Prem Breaker Absorption Core"
 
-            # Sweep Wick: strictly outside the Breaker Mitigation line
-            sweep_idx_short = min(15, s_mt_idx + 1)
-            snap_roles[sweep_idx_short] = "PREM_SWEEP_WICK"
-            snap_reason[sweep_idx_short] = "Outer Mitigation Liquidity Sweep"
+                sweep_idx_short = min(15, s_mt_idx + 1)
+                snap_roles[sweep_idx_short] = "PREM_SWEEP_WICK"
+                snap_reason[sweep_idx_short] = "Outer Mitigation Liquidity Sweep"
 
-            # Levels higher than sweep: generic external runway
-            for r_ext in range(sweep_idx_short + 1, 16):
-                snap_roles[r_ext] = "PREM_EXT_RUNWAY"
-                snap_reason[r_ext] = "External Buffer Runway"
+                for r_ext in range(sweep_idx_short + 1, 16):
+                    snap_roles[r_ext] = "PREM_EXT_RUNWAY"
+                    snap_reason[r_ext] = "External Buffer Runway"
 
         # Strictly enforce price monotonicity
         for i in range(1, 16):
@@ -437,10 +477,23 @@ class HarmonicGridGeometry:
                 sl_px = 0.0
                 r_target = 0.0
 
+            rot_sched = list(self.M4_UNIFIED_SCHEDULES.get(idx, [])) if (is_m4 and is_active) else []
+            if is_m4:
+                if is_active and rot_sched:
+                    cap = len(rot_sched)
+                    r_target = self.r_side_budget * rot_sched[0]
+                else:
+                    cap = 0
+                    r_target = 0.0
+
+            is_p = ("HL_PERP" in self.instrument or "-USD" in self.instrument or (self.instrument in HL_PERP_SPECS or self.instrument in IC_FX_SPECS))
             if cap > 0 and k_i > 0:
                 exact_qty = r_target / k_i
-                is_p = ("HL_PERP" in self.instrument or "-USD" in self.instrument or (self.instrument in HL_PERP_SPECS or self.instrument in IC_FX_SPECS))
-                contracts = max(0.01, round(exact_qty, 2)) if is_p else max(1, round(exact_qty))
+                if is_m4:
+                    # M4-Clean fractional 0.01 sizing: floor to 0.01 step; if < 0.01 keep at 0 rather than blowing out budget
+                    contracts = round(int(exact_qty * 100.0) / 100.0, 2) if is_p else int(exact_qty)
+                else:
+                    contracts = max(0.01, round(exact_qty, 2)) if is_p else max(1, round(exact_qty))
                 realized_risk = round(contracts * k_i, 2)
             else:
                 exact_qty = 0.0
@@ -476,41 +529,53 @@ class HarmonicGridGeometry:
                 "risk_dollar": realized_risk,
                 "reward_dollar": reward_dollar,
                 "rr_ratio": rr_ratio,
-                "weight": contracts,
+                "weight": rot_sched[0] if rot_sched else contracts,
+                "target_risk_dollar": round(r_target, 2),
+                "rot_risk_schedule": rot_sched,
+                "d_mt_exact": d_mt_exact,
+                "s_mt_exact": s_mt_exact,
+                "r_side_budget": self.r_side_budget,
                 "decimal_multiplier": 1.0,
                 "is_active": is_active
             }
 
-        # Dynamic greedy budget optimizer: fill remaining budget without exceeding r_side_budget
+        # Dynamic budget optimizer: fill remaining budget without exceeding r_side_budget
         for active_side in ["LONG", "SHORT"]:
             active_rungs = [idx for idx, r in grid.items() if r.get("side") == active_side and r.get("cap", 0) > 0 and r.get("k_i", 0) > 0]
             if not active_rungs:
                 continue
 
-            # Step 1: If initial rounded contracts exceed budget, trim from highest-risk rung down
             current_risk = sum(grid[idx]["contracts"] * grid[idx]["k_i"] for idx in active_rungs)
             step_q = 0.01 if ("HL_PERP" in self.instrument or "-USD" in self.instrument or (self.instrument in HL_PERP_SPECS or self.instrument in IC_FX_SPECS)) else 1
-            while current_risk > self.r_side_budget and any(grid[idx]["contracts"] > step_q for idx in active_rungs):
-                candidates = [idx for idx in active_rungs if grid[idx]["contracts"] > step_q]
-                idx_to_trim = max(candidates, key=lambda i: grid[i]["k_i"])
+            min_q = 0 if is_m4 else step_q
+            while current_risk > self.r_side_budget and any(grid[idx]["contracts"] > min_q for idx in active_rungs):
+                candidates = [idx for idx in active_rungs if grid[idx]["contracts"] > min_q]
+                if is_m4:
+                    idx_to_trim = max(candidates, key=lambda i: (grid[i]["contracts"] * grid[i]["k_i"]) - grid[i].get("target_risk_dollar", 0.0))
+                else:
+                    idx_to_trim = max(candidates, key=lambda i: grid[i]["k_i"])
                 grid[idx_to_trim]["contracts"] = round(grid[idx_to_trim]["contracts"] - step_q, 2)
                 current_risk = sum(grid[idx]["contracts"] * grid[idx]["k_i"] for idx in active_rungs)
 
-            # Step 2: Utilize unused budget cash by adding contracts where unit risk k_i is lowest
             rem_budget = self.r_side_budget - current_risk
             while rem_budget > 0:
-                eligible = [idx for idx in active_rungs if grid[idx]["k_i"] <= rem_budget]
+                eligible = [idx for idx in active_rungs if (grid[idx]["k_i"] * step_q) <= rem_budget]
                 if not eligible:
                     break
-                best_idx = min(eligible, key=lambda i: grid[i]["k_i"])
+                if is_m4:
+                    deficit_eligible = [i for i in eligible if (grid[i].get("target_risk_dollar", 0.0) - grid[i]["contracts"] * grid[i]["k_i"]) >= (grid[i]["k_i"] * step_q * 0.5)]
+                    if not deficit_eligible:
+                        break
+                    best_idx = max(deficit_eligible, key=lambda i: (grid[i].get("target_risk_dollar", 0.0) - grid[i]["contracts"] * grid[i]["k_i"]))
+                else:
+                    best_idx = min(eligible, key=lambda i: grid[i]["k_i"])
                 grid[best_idx]["contracts"] = round(grid[best_idx]["contracts"] + step_q, 2)
-                rem_budget -= grid[best_idx]["k_i"]
+                rem_budget -= (grid[best_idx]["k_i"] * step_q)
 
-            # Step 3: Recompute final dollar values
             for idx in active_rungs:
                 c = grid[idx]["contracts"]
                 grid[idx]["risk_dollar"] = round(c * grid[idx]["k_i"], 2)
-                grid[idx]["reward_dollar"] = round(c * grid[idx]["reward_pts"] * self.multiplier, 2)
+                grid[idx]["reward_dollar"] = round(max(0.0, c * grid[idx]["reward_pts"] * self.multiplier - (self.fee_per_rt * c)), 2)
                 grid[idx]["rr_ratio"] = round(grid[idx]["reward_dollar"] / grid[idx]["risk_dollar"], 2) if grid[idx]["risk_dollar"] > 0 else 0.0
 
         return grid
@@ -566,13 +631,13 @@ class HarmonicGridGeometry:
         max_L = max(d_diag["width_L"], s_diag["width_L"])
         if max_L <= 0:
             composite_regime = "NORMAL"
-            composite_fit = "OPTION_A"
+            composite_fit = "OPTION_M4_UNIFIED"
         elif max_L < 3.0:
             composite_regime = "NARROW"
-            composite_fit = "OPTION_C"
-        elif max_L <= 5.0:
+            composite_fit = "OPTION_I_QUARTILE_BOX"
+        elif max_L <= 5.5:
             composite_regime = "NORMAL"
-            composite_fit = "OPTION_A"
+            composite_fit = "OPTION_M4_UNIFIED"
         else:
             composite_regime = "WIDE"
             composite_fit = "OPTION_B"
@@ -616,6 +681,14 @@ class HarmonicGridGeometry:
         opt_d_prem = [r for r in opt_d_prem if 9 <= r <= 15]
 
         configs = {
+            "OPTION_M4_UNIFIED": {
+                "name": "Unified Core (5-Rung M4-Clean)",
+                "desc": "70% L3/L4 core, L1/L7 disarmed, non-increasing rotations + persisted MT_FAIL",
+                "discount_rungs": [2, 3, 4, 5, 6],
+                "premium_rungs": [10, 11, 12, 13, 14],
+                "l7_policy": "Disarmed (L1/L7 off, MT_FAIL guarded)",
+                "is_m4_unified": True
+            },
             "OPTION_A": {
                 "name": "6-Level Balanced",
                 "desc": "Full density with rotational chop capping",
@@ -672,42 +745,56 @@ class HarmonicGridGeometry:
             N = len(d_rungs)
             r_target = self.r_side_budget / N
 
-            k_weights_disc = []
-            for r in d_rungs:
-                rung_item = full_grid[r]
-                dist_pts = abs(rung_item["price"] - self.sl_low)
-                k_i = (dist_pts * self.multiplier) + self.fee_per_rt
-                k_weights_disc.append(k_i)
-
-            if cfg.get("is_ratio_weighted", False):
-                # Ratio-driven allocation: allocate by structural role weight rather than pure distance-to-stop
-                weights = []
-                for r in d_rungs:
-                    rg_role = full_grid[r]["role"]
-                    if r in [6, 7, 9, 10]:  # Midline rotational velocity corridor
-                        weights.append(1.8)
-                    elif "FRONT" in rg_role or "MT" in rg_role:  # Structural breaker edge
-                        weights.append(1.6)
-                    elif "QUARTILE" in rg_role:
-                        weights.append(1.2)
-                    else:
-                        weights.append(1.0)
-                sum_w = sum(weights)
-                budget_shares = [(w / sum_w) * self.r_side_budget for w in weights]
-                is_f = (self.instrument in IC_FX_SPECS or self.instrument in HL_PERP_SPECS)
-                ladder_qty = [max(0.01, round(b_share / k, 2)) if is_f else max(1, round(b_share / k)) for b_share, k in zip(budget_shares, k_weights_disc)]
-            else:
-                is_f = (self.instrument in IC_FX_SPECS or self.instrument in HL_PERP_SPECS)
-                ladder_qty = [max(0.01, round(r_target / k, 2)) if is_f else max(1, round(r_target / k)) for k in k_weights_disc]
-
-            total_catastrophic_risk = sum(q * k for q, k in zip(ladder_qty, k_weights_disc))
-            sq = 0.01 if (self.instrument in IC_FX_SPECS or self.instrument in HL_PERP_SPECS) else 1
-            while total_catastrophic_risk > self.r_side_budget and any(q > sq for q in ladder_qty):
-                # When trimming, trim from lowest weight/efficiency rungs first instead of automatically starving middle rungs
-                candidates = [i for i, q in enumerate(ladder_qty) if q > sq]
-                idx_to_trim = min(candidates, key=lambda i: (1.0 / k_weights_disc[i]))
-                ladder_qty[idx_to_trim] = round(ladder_qty[idx_to_trim] - sq, 2)
+            if cfg.get("is_m4_unified", False):
+                m4_grid = self.generate_grid(
+                    active_discount_rungs=d_rungs,
+                    active_premium_rungs=p_rungs,
+                    brk_low_front=brk_low_front,
+                    brk_low_back=brk_low_back,
+                    brk_low_poc=brk_low_poc,
+                    brk_high_front=brk_high_front,
+                    brk_high_back=brk_high_back,
+                    brk_high_poc=brk_high_poc,
+                    profile_key="OPTION_M4_UNIFIED"
+                )
+                k_weights_disc = [m4_grid[r]["k_i"] for r in d_rungs]
+                ladder_qty = [m4_grid[r]["contracts"] for r in d_rungs]
                 total_catastrophic_risk = sum(q * k for q, k in zip(ladder_qty, k_weights_disc))
+            else:
+                k_weights_disc = []
+                for r in d_rungs:
+                    rung_item = full_grid[r]
+                    dist_pts = abs(rung_item["price"] - self.sl_low)
+                    k_i = (dist_pts * self.multiplier) + self.fee_per_rt
+                    k_weights_disc.append(k_i)
+
+                if cfg.get("is_ratio_weighted", False):
+                    weights = []
+                    for r in d_rungs:
+                        rg_role = full_grid[r]["role"]
+                        if r in [6, 7, 9, 10]:
+                            weights.append(1.8)
+                        elif "FRONT" in rg_role or "MT" in rg_role:
+                            weights.append(1.6)
+                        elif "QUARTILE" in rg_role:
+                            weights.append(1.2)
+                        else:
+                            weights.append(1.0)
+                    sum_w = sum(weights)
+                    budget_shares = [(w / sum_w) * self.r_side_budget for w in weights]
+                    is_f = (self.instrument in IC_FX_SPECS or self.instrument in HL_PERP_SPECS)
+                    ladder_qty = [max(0.01, round(b_share / k, 2)) if is_f else max(1, round(b_share / k)) for b_share, k in zip(budget_shares, k_weights_disc)]
+                else:
+                    is_f = (self.instrument in IC_FX_SPECS or self.instrument in HL_PERP_SPECS)
+                    ladder_qty = [max(0.01, round(r_target / k, 2)) if is_f else max(1, round(r_target / k)) for k in k_weights_disc]
+
+                total_catastrophic_risk = sum(q * k for q, k in zip(ladder_qty, k_weights_disc))
+                sq = 0.01 if (self.instrument in IC_FX_SPECS or self.instrument in HL_PERP_SPECS) else 1
+                while total_catastrophic_risk > self.r_side_budget and any(q > sq for q in ladder_qty):
+                    candidates = [i for i, q in enumerate(ladder_qty) if q > sq]
+                    idx_to_trim = min(candidates, key=lambda i: (1.0 / k_weights_disc[i]))
+                    ladder_qty[idx_to_trim] = round(ladder_qty[idx_to_trim] - sq, 2)
+                    total_catastrophic_risk = sum(q * k for q, k in zip(ladder_qty, k_weights_disc))
 
             level_rules_long = []
             for r, q in zip(d_rungs, ladder_qty):

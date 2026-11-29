@@ -1,7 +1,7 @@
 (function() {
   const P = [
     ["AUTO_V5", "🤖 AUTO_V5 (Best Fit)"],
-    ["OPTION_A", "Option A • 6-Rung"],
+    ["OPTION_M4_UNIFIED", "Unified Core • 5-Rung M4-Clean"],
     ["OPTION_B", "Option B • 3-Rung"],
     ["OPTION_C", "Option C • 4-Rung"],
     ["SNAPPED", "Option D • Snapped"],

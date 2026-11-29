@@ -2429,7 +2429,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     brk_low_back=setup["brk_low_back"],
                     brk_low_front=setup["brk_low_front"],
                     brk_high_front=setup["brk_high_front"],
-                    brk_high_back=setup["brk_high_back"]
+                    brk_high_back=setup["brk_high_back"],
+                    profile_key=mode
                 )
 
                 grid_list = []
@@ -2620,7 +2621,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             opts = proposal.get("options", {})
             dyn_custom = derive_asymmetric_rungs(geom, low, high, df, db, sf, sb)
             profile_defs = [
-                ("OPTION_A", "6-Level Balanced", opts.get("OPTION_A", {}).get("discount_rungs", [2,3,4,5,6,7]), opts.get("OPTION_A", {}).get("premium_rungs", [9,10,11,12,13,14])),
+                ("OPTION_M4_UNIFIED", "Unified Core (5-Rung M4-Clean)", opts.get("OPTION_M4_UNIFIED", {}).get("discount_rungs", [2,3,4,5,6]), opts.get("OPTION_M4_UNIFIED", {}).get("premium_rungs", [10,11,12,13,14])),
                 ("OPTION_B", "Conservative Backbone (3-Rung)", opts.get("OPTION_B", {}).get("discount_rungs", [2,4,6]), opts.get("OPTION_B", {}).get("premium_rungs", [10,12,14])),
                 ("OPTION_C", "Structural Core (4-Rung)", opts.get("OPTION_C", {}).get("discount_rungs", [3,4,6,7]), opts.get("OPTION_C", {}).get("premium_rungs", [9,10,12,13])),
                 ("SNAPPED", "Breaker Snapped (Mitigation Priority)", dyn_custom["SNAPPED"]["discount_rungs"], dyn_custom["SNAPPED"]["premium_rungs"]),
@@ -2638,7 +2639,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     active_premium_rungs=prem,
                     target_mapping=opts.get(opt_key, {}).get("target_mapping"),
                     brk_low_back=db, brk_low_front=df,
-                    brk_high_front=sf, brk_high_back=sb
+                    brk_high_front=sf, brk_high_back=sb,
+                    profile_key=opt_key
                 )
                 long_risk = sum(r.get("risk_dollar", 0.0) for r in g.values() if r.get("side") == "LONG" and r.get("contracts", 0) > 0)
                 short_risk = sum(r.get("risk_dollar", 0.0) for r in g.values() if r.get("side") == "SHORT" and r.get("contracts", 0) > 0)

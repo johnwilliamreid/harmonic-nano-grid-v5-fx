@@ -65,20 +65,61 @@ class GridDataEngine:
             );
             """)
 
-            # Safe schema migration for Pre-Launch Structural Advisory metadata
+            # Safe schema migration for Pre-Launch Structural Advisory & Lifecycle metadata
             for col_def in [
                 "advisory_score REAL",
+                "geometry_score REAL",
                 "advisory_tier TEXT",
                 "s_brk_fit REAL",
                 "s_symmetry REAL",
                 "s_mt REAL",
                 "demand_mit TEXT",
                 "supply_mit TEXT",
+                "status TEXT DEFAULT 'ACTIVE'",
+                "mt_long_state TEXT DEFAULT 'FRESH'",
+                "mt_short_state TEXT DEFAULT 'FRESH'",
             ]:
                 try:
                     cur.execute(f"ALTER TABLE analytics_sessions ADD COLUMN {col_def};")
                 except Exception:
                     pass
+
+            # 4b. Passive Virtual Rung Excursions
+            cur.execute("""
+            CREATE TABLE IF NOT EXISTS shadow_rung_excursions (
+                touch_id TEXT PRIMARY KEY,
+                session_uid TEXT,
+                instrument TEXT,
+                rung_idx INTEGER,
+                side TEXT,
+                touch_price REAL,
+                s_harvest REAL,
+                touch_time REAL,
+                mfe_pts REAL DEFAULT 0.0,
+                mae_pts REAL DEFAULT 0.0,
+                mfe_ratio REAL DEFAULT 0.0,
+                hit_0_5x INTEGER DEFAULT 0,
+                hit_1_0x INTEGER DEFAULT 0,
+                hit_1_5x INTEGER DEFAULT 0,
+                resolved INTEGER DEFAULT 0
+            );
+            """)
+
+            # 5. State-Machine Transitions Ledger (MT_FAIL / MT_HELD persistence)
+            cur.execute("""
+            CREATE TABLE IF NOT EXISTS state_transitions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_uid TEXT,
+                timestamp REAL,
+                instrument TEXT,
+                side TEXT,
+                old_state TEXT,
+                new_state TEXT,
+                reason TEXT,
+                trigger_price REAL,
+                mt_price REAL
+            );
+            """)
 
             # 2. Microstructure Level Cycles (MFE / MAE Excursion Tracking)
             cur.execute("""
@@ -166,60 +207,139 @@ class GridDataEngine:
 
     def start_session(self, session_uid: str, geom: Any, instrument: str, posture: str, profile_name: str, risk: float, timeframe: str = "15m", advisory: Optional[Dict[str, Any]] = None):
         """Initializes a new tracking session, logs pre-launch advisory geometry, and builds the counterfactual Option A shadow grid."""
+        prev_uid = getattr(self, "session_uid", None)
         self.session_uid = session_uid
         self.geom = geom
         self.instrument = instrument
-        self.multiplier = getattr(geom, "multiplier", 2.0)
-        self.fee_per_rt = getattr(geom, "fee_per_rt", 1.86)
+        self.multiplier = getattr(geom, "multiplier", 100000.0)
+        self.fee_per_rt = getattr(geom, "fee_per_rt", 7.0)
+        self.r_side_budget = float(risk)
+        self.shadow_active = True
+
+        # Reset cumulative session accumulators cleanly on every new session
+        self.actual_stats = {"realized_pnl": 0.0, "total_fees": 0.0, "harvests": 0, "stops": 0}
+        self.shadow_stats = {"realized_pnl": 0.0, "total_fees": 0.0, "harvests": 0, "stops": 0}
+        if hasattr(self, "_virtual_touches"):
+            self._virtual_touches.clear()
+        if hasattr(self, "_last_touch_ts"):
+            self._last_touch_ts.clear()
 
         adv = advisory or {}
         adv_score = adv.get("score")
+        geom_score = adv.get("geometry_score")
         adv_tier = adv.get("tier")
         s_brk_fit = adv.get("s_brk_fit")
         s_symmetry = adv.get("s_symmetry")
         s_mt = adv.get("s_mt")
         d_mit = adv.get("demand_mit")
         s_mit = adv.get("supply_mit")
+        now_ts = time.time()
 
         with sqlite3.connect(self.db_path) as conn:
+            if prev_uid and prev_uid != session_uid:
+                n_fills = conn.execute("SELECT COUNT(*) FROM level_cycles WHERE session_uid = ?", (prev_uid,)).fetchone()[0]
+                n_virt = conn.execute("SELECT COUNT(*) FROM shadow_rung_excursions WHERE session_uid = ?", (prev_uid,)).fetchone()[0]
+                new_st = "SUPERSEDED_EMPTY" if (n_fills == 0 and n_virt == 0) else "SUPERSEDED"
+                conn.execute("UPDATE analytics_sessions SET ended_at = COALESCE(ended_at, ?), status = ? WHERE session_uid = ?", (now_ts, new_st, prev_uid))
+
             conn.execute("""
             INSERT OR REPLACE INTO analytics_sessions 
             (session_uid, instrument, timeframe, range_low, range_high, p_eq, s_step, s_harvest, posture, profile_name, risk_budget, created_at,
-             advisory_score, advisory_tier, s_brk_fit, s_symmetry, s_mt, demand_mit, supply_mit)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             advisory_score, geometry_score, advisory_tier, s_brk_fit, s_symmetry, s_mt, demand_mit, supply_mit, status, mt_long_state, mt_short_state)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 'FRESH', 'FRESH')
             """, (
                 session_uid, instrument, timeframe,
                 geom.range_low, geom.range_high,
                 (geom.range_low + geom.range_high) / 2.0,
                 geom.s_step, geom.s_harvest,
-                posture, profile_name, risk, time.time(),
-                adv_score, adv_tier, s_brk_fit, s_symmetry, s_mt, d_mit, s_mit
+                posture, profile_name, risk, now_ts,
+                adv_score, geom_score, adv_tier, s_brk_fit, s_symmetry, s_mt, d_mit, s_mit
             ))
             conn.commit()
 
-        # Build Counterfactual Option A: 6-Level Balanced Symmetrical Grid
-        # (L2-L7 Long, L9-L14 Short, equal contract allocation, zero bias suppression)
+        # Build Counterfactual Option A: 6-Level Balanced Symmetrical Grid (0.01 fractional lots matched to r_side_budget)
         self.shadow_grid.clear()
-        base_contracts = 1
+        s_step = getattr(geom, "s_step", 0.0)
+        sl_low = geom.range_low - s_step
+        sl_high = geom.range_high + s_step
+        per_rung_budget = float(risk) / 6.0 if risk > 0 else 0.0
+        lot_step = getattr(geom, "lot_step", 0.01) or 0.01
+        min_lot = getattr(geom, "min_qty", 0.01) or 0.01
         for i in range(2, 8): # Discount rungs
-            px = geom.range_low + i * geom.s_step
+            px = geom.range_low + i * s_step
+            unit_risk = abs(px - sl_low) * self.multiplier + self.fee_per_rt
+            raw_lots = (per_rung_budget / unit_risk) if unit_risk > 0 else min_lot
+            lots = round(max(min_lot, int(raw_lots / lot_step) * lot_step), 2)
             self.shadow_grid[i] = {
-                "side": "LONG", "price": px, "tp": px + geom.s_harvest, "sl": geom.range_low,
-                "contracts": base_contracts, "state": "IDLE"
+                "side": "LONG", "price": px, "tp": px + geom.s_harvest, "sl": sl_low,
+                "contracts": lots, "state": "IDLE"
             }
         for i in range(9, 15): # Premium rungs
-            px = geom.range_low + i * geom.s_step
+            px = geom.range_low + i * s_step
+            unit_risk = abs(sl_high - px) * self.multiplier + self.fee_per_rt
+            raw_lots = (per_rung_budget / unit_risk) if unit_risk > 0 else min_lot
+            lots = round(max(min_lot, int(raw_lots / lot_step) * lot_step), 2)
             self.shadow_grid[i] = {
-                "side": "SHORT", "price": px, "tp": px - geom.s_harvest, "sl": geom.range_high,
-                "contracts": base_contracts, "state": "IDLE"
+                "side": "SHORT", "price": px, "tp": px - geom.s_harvest, "sl": sl_high,
+                "contracts": lots, "state": "IDLE"
             }
         logger.info(f"Initialized GridDataEngine session {session_uid} with {len(self.shadow_grid)} shadow rungs.")
+
+    def stop_shadow_tracking(self, reason: str = "DISARMED"):
+        """Halts shadow excursion and counterfactual benchmark recording when container is inactive."""
+        self.shadow_active = False
+        if hasattr(self, "_virtual_touches"):
+            self._virtual_touches.clear()
+        if self.session_uid:
+            try:
+                with sqlite3.connect(self.db_path) as conn:
+                    conn.execute(
+                        "UPDATE analytics_sessions SET ended_at = COALESCE(ended_at, ?), status = ? WHERE session_uid = ?",
+                        (time.time(), reason, self.session_uid)
+                    )
+                    conn.commit()
+            except Exception:
+                pass
+
+    def record_state_transition(self, session_uid: Optional[str], instrument: str, side: str, old_state: str, new_state: str, reason: str, trigger_price: float, mt_price: float):
+        """Persists MT_FAIL / MT_HELD lockout state immediately to SQLite so restarts never re-arm a failed side."""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("""
+                    INSERT INTO state_transitions (session_uid, timestamp, instrument, side, old_state, new_state, reason, trigger_price, mt_price)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (session_uid, time.time(), instrument, side.upper(), old_state, new_state, reason, float(trigger_price), float(mt_price)))
+                if session_uid:
+                    col = "mt_long_state" if side.upper() == "LONG" else "mt_short_state"
+                    conn.execute(f"UPDATE analytics_sessions SET {col} = ? WHERE session_uid = ?", (new_state, session_uid))
+                conn.commit()
+        except Exception as e:
+            logger.warning(f"Error persisting state transition: {e}")
+
+    def load_session_mt_states(self, session_uid: Optional[str]) -> Dict[str, str]:
+        """Reloads persisted per-side mt_state for an active session on runner startup."""
+        out = {"LONG": "FRESH", "SHORT": "FRESH"}
+        if not session_uid:
+            return out
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT mt_long_state, mt_short_state FROM analytics_sessions WHERE session_uid = ?",
+                    (session_uid,)
+                ).fetchone()
+                if row:
+                    if row[0]: out["LONG"] = str(row[0])
+                    if row[1]: out["SHORT"] = str(row[1])
+        except Exception:
+            pass
+        return out
 
     def record_cycle_entry(self, cycle_id: str, rung_idx: int, side: str, fill_px: float, tp_px: float, sl_px: float, s_harvest: float, model_type: str = "MEAN_REVERSION", target_milestone: Optional[float] = None):
         """Registers a live entry fill and starts active MFE/MAE tracking."""
         t_dist = abs(tp_px - fill_px)
         self.active_cycles[cycle_id] = {
             "session_uid": self.session_uid,
+            "multiplier": self.multiplier,
             "rung_idx": rung_idx,
             "side": side,
             "entry_price": fill_px,
@@ -269,7 +389,9 @@ class GridDataEngine:
                 dist = c.get("structural_dist_pts", 0.0)
                 c["milestone_progress"] = round(c["mfe_pts"] / dist, 3) if dist > 0 else 0.0
 
-        # 2. Simulate Counterfactual Shadow Option A Benchmark
+        # 2. Simulate Counterfactual Shadow Option A Benchmark (strictly gated on active session)
+        if not getattr(self, "shadow_active", False):
+            return
         for idx, r in self.shadow_grid.items():
             st = r["state"]
             side = r["side"]
@@ -337,8 +459,8 @@ class GridDataEngine:
                     cycle_id, c["session_uid"], c["rung_idx"], c["side"],
                     c["entry_price"], exit_px, c["tp_price"], c["sl_price"], s_h,
                     c["entry_time"], now, duration,
-                    mae_pts, mae_pts * self.multiplier,
-                    mfe_pts, mfe_pts * self.multiplier,
+                    mae_pts, mae_pts * c.get("multiplier", self.multiplier),
+                    mfe_pts, mfe_pts * c.get("multiplier", self.multiplier),
                     mfe_ratio,
                     1 if c["hit_0_5x"] else 0,
                     1 if c["hit_1_0x"] else 0,
@@ -412,8 +534,10 @@ class GridDataEngine:
             """)
             conn.commit()
 
-    def track_virtual_rung_touches(self, live_px: float, now: float, geom: Any, instrument: str = "MNQ"):
-        """Passive observer: logs virtual 15-min excursions across all 17 rungs."""
+    def track_virtual_rung_touches(self, live_px: float, now: float, geom: Any, instrument: str = "EURUSD", is_active: bool = True):
+        """Passive observer: logs virtual 15-min excursions across all 17 rungs while container is active."""
+        if not is_active or not getattr(self, "shadow_active", False) or not getattr(self, "session_uid", None):
+            return
         if not geom or live_px <= 0:
             return
         if not hasattr(self, "_virtual_touches"):
@@ -601,6 +725,7 @@ class GridDataEngine:
                     ROUND(COALESCE(SUM(c.net_pnl), 0.0), 2) AS net_pnl
                 FROM analytics_sessions s
                 LEFT JOIN level_cycles c ON c.session_uid = s.session_uid AND c.exit_type IS NOT NULL
+                WHERE COALESCE(s.status, 'ACTIVE') != 'SUPERSEDED_EMPTY'
                 GROUP BY COALESCE(s.advisory_tier, 'UNSCORED')
                 ORDER BY
                     CASE COALESCE(s.advisory_tier, 'UNSCORED')
@@ -612,3 +737,95 @@ class GridDataEngine:
                     END ASC
             """).fetchall()
             return [dict(r) for r in rows]
+
+    def _ensure_bias_columns(self):
+        with sqlite3.connect(self.db_path) as conn:
+            cols = [r[1] for r in conn.execute("PRAGMA table_info(bias_evaluations)").fetchall()]
+            for col, typ in [
+                ("s_spatial", "REAL DEFAULT 0.0"),
+                ("s_chrono", "REAL DEFAULT 0.0"),
+                ("s_formation", "REAL DEFAULT 0.0"),
+                ("s_integrity", "REAL DEFAULT 0.0"),
+                ("s_touch_reaction", "REAL DEFAULT 0.0"),
+                ("s_price_disp", "REAL DEFAULT 0.0"),
+                ("disarmed_side", "TEXT DEFAULT 'NONE'"),
+            ]:
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE bias_evaluations ADD COLUMN {col} {typ}")
+            conn.commit()
+
+    def log_bias_evaluation(self, session_uid: Optional[str], live_px: float, bias_data: Dict[str, Any]):
+        if not live_px or live_px <= 0 or not session_uid:
+            return
+        if not getattr(self, "_bias_cols_checked", False):
+            self._ensure_bias_columns()
+            self._bias_cols_checked = True
+        now = time.time()
+        directive = str(bias_data.get("directive", "TWO_SIDED_BALANCED"))
+        disarmed_side = "SHORT" if "DISARM_SHORTS" in directive else ("LONG" if "DISARM_LONGS" in directive else "NONE")
+        eval_id = f"BIAS_{session_uid}_{int(now)}"
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO bias_evaluations (
+                    eval_id, session_uid, timestamp, regime, directive, score_bias, entry_ref_price,
+                    s_spatial, s_chrono, s_formation, s_integrity, s_touch_reaction, s_price_disp, disarmed_side
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                eval_id, session_uid, now,
+                bias_data.get("regime", "NEUTRAL_EQUILIBRIUM"),
+                directive,
+                float(bias_data.get("s_bias", 0.0)),
+                float(live_px),
+                float(bias_data.get("s_spatial", 0.0)),
+                float(bias_data.get("s_chrono", 0.0)),
+                float(bias_data.get("s_formation", 0.0)),
+                float(bias_data.get("s_integrity", 0.0)),
+                float(bias_data.get("s_touch_reaction", 0.0)),
+                float(bias_data.get("s_price_disp", 0.0)),
+                disarmed_side,
+            ))
+            conn.commit()
+
+    def resolve_bias_evaluations(self, live_px: float, geom: Any = None, mult: float = 100000.0):
+        if not live_px or live_px <= 0:
+            return
+        now = time.time()
+        s_harvest = getattr(geom, "s_harvest", 0.0) if geom else 0.0
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows_5m = conn.execute("""
+                SELECT eval_id FROM bias_evaluations
+                WHERE px_5m IS NULL AND (? - timestamp) >= 300
+                LIMIT 50
+            """, (now,)).fetchall()
+            for r in rows_5m:
+                conn.execute("UPDATE bias_evaluations SET px_5m = ? WHERE eval_id = ?", (float(live_px), r["eval_id"]))
+
+            rows_15m = conn.execute("""
+                SELECT eval_id, entry_ref_price, directive FROM bias_evaluations
+                WHERE px_15m IS NULL AND (? - timestamp) >= 900
+                LIMIT 50
+            """, (now,)).fetchall()
+            for r in rows_15m:
+                p0 = float(r["entry_ref_price"] or live_px)
+                directive = str(r["directive"] or "")
+                move = live_px - p0
+                avoided_sl = 0.0
+                missed_harv = 0.0
+                if "DISARM_SHORTS" in directive and s_harvest > 0:
+                    if move >= s_harvest:
+                        avoided_sl = round(move * mult, 2)
+                    elif move <= -s_harvest:
+                        missed_harv = round(s_harvest * mult, 2)
+                elif "DISARM_LONGS" in directive and s_harvest > 0:
+                    if move <= -s_harvest:
+                        avoided_sl = round(abs(move) * mult, 2)
+                    elif move >= s_harvest:
+                        missed_harv = round(s_harvest * mult, 2)
+                net_alpha = round(avoided_sl - missed_harv, 2)
+                conn.execute("""
+                    UPDATE bias_evaluations
+                    SET px_15m = ?, avoided_stop_dlr = ?, missed_harvest_dlr = ?, net_bias_alpha = ?
+                    WHERE eval_id = ?
+                """, (float(live_px), avoided_sl, missed_harv, net_alpha, r["eval_id"]))
+            conn.commit()
