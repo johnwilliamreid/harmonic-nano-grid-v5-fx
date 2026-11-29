@@ -232,16 +232,16 @@ class HarmonicGridGeometry:
                 'default_cap': 1
             }
     M4_UNIFIED_SCHEDULES = {
-        2: [0.10, 0.10],
-        3: [0.30, 0.30, 0.225],
-        4: [0.40, 0.40, 0.30, 0.20],
-        5: [0.10, 0.10],
-        6: [0.10, 0.10],
-        10: [0.10, 0.10],
-        11: [0.10, 0.10],
-        12: [0.40, 0.40, 0.30, 0.20],
-        13: [0.30, 0.30, 0.225],
-        14: [0.10, 0.10],
+        2:  [0.10],
+        3:  [0.30, 0.21, 0.147, 0.103],
+        4:  [0.40, 0.28, 0.196, 0.137],
+        5:  [0.10, 0.07, 0.049],
+        6:  [0.10, 0.07],
+        10: [0.10, 0.07],
+        11: [0.10, 0.07, 0.049],
+        12: [0.40, 0.28, 0.196, 0.137],
+        13: [0.30, 0.21, 0.147, 0.103],
+        14: [0.10],
     }
 
     def generate_grid(
@@ -313,12 +313,14 @@ class HarmonicGridGeometry:
                 d_mt_idx = max(1, min(d_front_idx - 1, int(round((mt_low - self.range_low) / self.s_step))))
 
                 cand_f = f_low if target_mapping else min(raw_prices[8] - self.tick_size, f_low)
-                prices[d_front_idx] = round_entry(cand_f, "LONG", self.tick_size)
+                if profile_key not in {"OPTION_M4_UNIFIED", "OPTION_A", "OPTION_B", "OPTION_C", "OPTION_I_QUARTILE_BOX"}:  # STATIC_HARMONIC
+                    prices[d_front_idx] = round_entry(cand_f, "LONG", self.tick_size)
                 snap_roles[d_front_idx] = "BREAKER_FRONT"
                 snap_reason[d_front_idx] = "Demand Breaker Front Edge (Exact)"
 
                 cand_mt = min(prices[d_front_idx] - self.tick_size, mt_low)
-                prices[d_mt_idx] = round_entry(cand_mt, "LONG", self.tick_size)
+                if profile_key not in {"OPTION_M4_UNIFIED", "OPTION_A", "OPTION_B", "OPTION_C", "OPTION_I_QUARTILE_BOX"}:  # STATIC_HARMONIC
+                    prices[d_mt_idx] = round_entry(cand_mt, "LONG", self.tick_size)
                 snap_roles[d_mt_idx] = "BREAKER_MT"
                 snap_reason[d_mt_idx] = "Demand Breaker 50% MT"
 
@@ -361,12 +363,14 @@ class HarmonicGridGeometry:
                 s_mt_idx = max(s_front_idx + 1, min(15, int(round((mt_high - self.range_low) / self.s_step))))
 
                 cand_sf = f_high if target_mapping else max(raw_prices[8] + self.tick_size, f_high)
-                prices[s_front_idx] = round_entry(cand_sf, "SHORT", self.tick_size)
+                if profile_key not in {"OPTION_M4_UNIFIED", "OPTION_A", "OPTION_B", "OPTION_C", "OPTION_I_QUARTILE_BOX"}:  # STATIC_HARMONIC
+                    prices[s_front_idx] = round_entry(cand_sf, "SHORT", self.tick_size)
                 snap_roles[s_front_idx] = "PREM_BREAKER_FRONT"
                 snap_reason[s_front_idx] = "Supply Breaker Front Edge (Exact)"
 
                 cand_smt = max(prices[s_front_idx] + self.tick_size, mt_high)
-                prices[s_mt_idx] = round_entry(cand_smt, "SHORT", self.tick_size)
+                if profile_key not in {"OPTION_M4_UNIFIED", "OPTION_A", "OPTION_B", "OPTION_C", "OPTION_I_QUARTILE_BOX"}:  # STATIC_HARMONIC
+                    prices[s_mt_idx] = round_entry(cand_smt, "SHORT", self.tick_size)
                 snap_roles[s_mt_idx] = "PREM_BREAKER_MT"
                 snap_reason[s_mt_idx] = "Supply Breaker 50% MT"
 
