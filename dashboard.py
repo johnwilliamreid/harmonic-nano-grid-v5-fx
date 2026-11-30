@@ -1094,13 +1094,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 let stagedCardsCache = [];
 
 function pxDec(sym) {
-  sym = (sym || window._LAST_TELEMETRY?.instrument || document.getElementById("inp-instrument")?.value || "").toUpperCase();
+  sym = (sym || document.getElementById("inp-instrument")?.value || window._LAST_TELEMETRY?.instrument || "").toUpperCase();
   if (sym === "XCUUSD" || sym === "HG") return 4;
   if (["XAUUSD","XAGUSD","USTEC","US500","DE40","FDXSM","UK100","US30","US2000","RTY","XTIUSD","BTCUSD","MNQ","NNQ","MES"].includes(sym)) return 2;
   return sym.includes("JPY") ? 3 : 5;
 }
-function pxTick(sym) { const dec = pxDec(sym); return dec === 5 ? 0.00001 : (dec === 3 ? 0.001 : 0.01); }
-function snapTick(val) { const t = pxTick(); return (Math.round(val / t) * t).toFixed(pxDec()); }
+function pxTick(sym) { const dec = pxDec(sym); return dec === 5 ? 0.00001 : (dec === 4 ? 0.0001 : (dec === 3 ? 0.001 : 0.01)); }
+function snapTick(val, sym) { const t = pxTick(sym); return (Math.round(val / t) * t).toFixed(pxDec(sym)); }
 function _unusedSnap(val) {
   return (Math.round(val * 4.0) / 4.0).toFixed(2);
 }
@@ -1230,17 +1230,17 @@ async function submitNewRange() {
 
   const payload = {
     instrument: instrument,
-    low: parseFloat(snapTick(low)),
-    high: parseFloat(snapTick(high)),
+    low: parseFloat(snapTick(low, instrument)),
+    high: parseFloat(snapTick(high, instrument)),
     tf, risk, macro_bias: macro,
     dir_recent: dir,
     touches,
     elapsed_minutes: elapsed_m,
     breakers: {
-      df: parseFloat(snapTick(df)),
-      db: parseFloat(snapTick(db)),
-      sf: parseFloat(snapTick(sf)),
-      sb: parseFloat(snapTick(sb))
+      df: parseFloat(snapTick(df, instrument)),
+      db: parseFloat(snapTick(db, instrument)),
+      sf: parseFloat(snapTick(sf, instrument)),
+      sb: parseFloat(snapTick(sb, instrument))
     }
   };
 
@@ -1259,6 +1259,8 @@ async function submitNewRange() {
       }
       document.getElementById('range-entry-drawer').style.display = 'none';
       await refreshTelemetry();
+    } else {
+      alert("Range staging error: " + (d.error || "Invalid range/asset parameters"));
     }
   } catch(e) {
     alert("Error submitting new range: " + e);
