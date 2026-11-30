@@ -640,6 +640,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       Asset: <span id="hdr-asset" style="color:var(--text); font-weight:700;">--</span> &bull;
       Boundaries: <span id="hdr-container" style="color:var(--text);">-- &mdash; --</span> (<span id="hdr-span">--</span> pts) &bull;
       Median Eq (L8): <span id="hdr-eq" style="color:var(--warn); font-weight:700;">--</span> &bull;
+      MT Guard: <span id="hdr-mt-state" style="font-weight:700; color:var(--bull);">L: FRESH | S: FRESH</span> &bull;
       Remaining Risk: <span id="hdr-rem-risk" class="mono" style="font-weight:700; color:var(--text);"><span style="color:var(--bull);">L: $0.00</span> | <span style="color:var(--bear);">S: $0.00</span></span>
     </div>
   </div>
@@ -1757,6 +1758,17 @@ async function refreshTelemetry() {
     const liveP = d.live_price || 0;
 
     if (d.instrument) { document.getElementById('hdr-asset').textContent = d.instrument; }
+    const mtEl = document.getElementById('hdr-mt-state');
+    if (mtEl && d.mt_state) {
+      const lSt = d.mt_state.LONG || 'FRESH';
+      const sSt = d.mt_state.SHORT || 'FRESH';
+      const fmtSt = (side, st) => {
+        if (st === 'MT_FAIL') return `<span style="color:var(--bear); background:rgba(239,68,68,0.18); padding:1px 5px; border-radius:4px;">🚨 ${side}: MT_FAIL (LOCKED)</span>`;
+        if (st === 'MT_HELD') return `<span style="color:var(--warn);">🛡️ ${side}: MT_HELD</span>`;
+        return `<span style="color:var(--bull);">${side}: ${st}</span>`;
+      };
+      mtEl.innerHTML = `${fmtSt('L', lSt)} | ${fmtSt('S', sSt)}`;
+    }
     document.getElementById('hdr-container').textContent = `${low.toFixed(pxDec(d.instrument))} — ${high.toFixed(pxDec(d.instrument))}`;
     document.getElementById('hdr-span').textContent = (d.container?.delta_p || 0).toFixed(pxDec(d.instrument));
     document.getElementById('hdr-eq').textContent = pEq.toFixed(pxDec(d.instrument));

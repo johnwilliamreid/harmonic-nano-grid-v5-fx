@@ -1,5 +1,5 @@
 from src.core.dispatcher import MultiAccountDispatcher
-from dashboard import set_fleet_flatten_callback, set_account_action_callback, set_account_budget_callback, set_account_instrument_callback
+from dashboard import set_fleet_flatten_callback, set_account_action_callback, set_account_budget_callback, set_account_instrument_callback, log_telegram_message
 from src.core.interfaces import OrderIntent
 import json
 import os
@@ -530,13 +530,181 @@ def run_live_session(args):
                     r["status"] = "MT_FAIL_LOCKED"
 
         print(f"🚨 [MT_FAIL LOCKOUT] {args.instrument} {args.tf} {reason} beyond {side_u} MT ({mt_px:.5f}) — canceled {canceled_cnt} unfilled entries, open brackets preserved.")
+        _open_side_usd = 0.0
+        _open_cnt = 0
+        _cur_px = float(state.get("last_price") or trig_px or 0.0)
+        for _r in grid_by_idx.values():
+            if _r.get("side") == side_u and _r.get("status") == "FILLED_IN_POSITION":
+                _q = float(_r.get("fill_qty") or _r.get("contracts") or 0.0)
+                _ep = float(_r.get("fill_price") or _r.get("price") or _cur_px)
+                _pts = (_cur_px - _ep) if side_u == "LONG" else (_ep - _cur_px)
+                _open_side_usd += (_pts * mult * _q) - (fee * _q)
+                _open_cnt += 1
+        state.setdefault("_mt_fail_underwater", {})[side_u] = ((float(state.get("realized_pnl", 0.0)) + _open_side_usd) < 0.0)
+
+        _px_s = f"{trig_px:.5f}" if trig_px < 20 else f"{trig_px:.2f}"
+        _mt_s = f"{mt_px:.5f}" if mt_px < 20 else f"{mt_px:.2f}"
+        mt_alert_html = (
+            f"🚨 <b>[MT_FAIL LOCKOUT &amp; SIDE DISARM] {args.instrument} ({args.tf})</b>\n"
+            f"• Breach: <code>{reason}</code> @ <code>{_px_s}</code> beyond <b>{side_u} MT</b> (<code>{_mt_s}</code>)\n"
+            f"• Action: Canceled <b>{canceled_cnt}</b> unfilled {side_u} entry limit(s); <b>{side_u}</b> new entries locked (<code>cap=0</code>); "
+            f"<b>{_open_cnt}</b> open rung(s) armed for relief-exit guard; opposing side live."
+        )
+        try:
+            log_telegram_message("OUT", mt_alert_html)
+        except Exception:
+            pass
         if bridge:
             try:
-                bridge.send(
-                    f"🚨 <b>[MT_FAIL LOCKOUT] {args.instrument} ({args.tf})</b>\n"
-                    f"• Reason: <code>{reason}</code> @ <code>{trig_px:.5f}</code> beyond <b>{side_u} MT</b> (<code>{mt_px:.5f}</code>)\n"
-                    f"• Action: Canceled <b>{canceled_cnt}</b> unfilled {side_u} entry limits; open positions & native TP/SL brackets preserved; opposing side live."
-                )
+                bridge.send(mt_alert_html)
+            except Exception:
+                pass
+        try:
+            update_telemetry({
+                "mt_state": state.get("mt_state", {"LONG": "FRESH", "SHORT": "FRESH"}),
+                "remaining_risk": get_live_remaining_risk(grid_by_idx, args.instrument, directive=bias_data.get("directive"), mt_state=state.get("mt_state")),
+                "grid": list(grid_by_idx.values()),
+            })
+        except Exception:
+            pass
+
+
+    def evaluate_post_mt_fail_relief_exit(live_px: float):
+        """
+        Once a side is in MT_FAIL and still carrying open inventory, bank a relief pullback
+        immediately when Total Session PnL >= +0.20R (or recovers to >= 0.0R if underwater at breach),
+        flattening ONLY the failed side while leaving the opposing side untouched.
+        """
+        if live_px <= 0 or not geom:
+            return
+        mt_map = state.get("mt_state") or {}
+        side_budget = float(getattr(geom, "r_side_budget", 0.0) or state.get("side_risk", 50.0) or 50.0)
+        profit_lock_usd = 0.20 * side_budget
+        uw_map = state.setdefault("_mt_fail_underwater", {})
+
+        for side_u in ("LONG", "SHORT"):
+            if mt_map.get(side_u) != "MT_FAIL":
+                continue
+            open_rungs = [
+                r for r in grid_by_idx.values()
+                if r.get("side") == side_u
+                and r.get("status") == "FILLED_IN_POSITION"
+                and float(r.get("fill_qty") or r.get("contracts") or 0) > 0
+            ]
+            if not open_rungs:
+                continue
+
+            open_side_usd = 0.0
+            for r in open_rungs:
+                ep = float(r.get("fill_price") or r.get("price") or 0.0)
+                q = float(r.get("fill_qty") or r.get("contracts") or 0.0)
+                pts = (live_px - ep) if side_u == "LONG" else (ep - live_px)
+                open_side_usd += (pts * mult * q) - (fee * q)
+
+            total_sess_usd = float(state.get("realized_pnl", 0.0)) + open_side_usd
+            if side_u not in uw_map:
+                uw_map[side_u] = (total_sess_usd < 0.0)
+
+            hit_profit_lock = total_sess_usd >= profit_lock_usd
+            hit_breakeven_rescue = bool(uw_map.get(side_u)) and (total_sess_usd >= 0.0)
+            if not (hit_profit_lock or hit_breakeven_rescue):
+                continue
+
+            trigger_tag = (
+                f"Profit-Lock (+{total_sess_usd / side_budget:.2f}R >= +0.20R)"
+                if hit_profit_lock
+                else f"Breakeven Rescue (${total_sess_usd:+.2f} >= $0.00)"
+            )
+            px_fmt = f"{live_px:.5f}" if live_px < 20 else f"{live_px:.2f}"
+            print(f"🛡️ [MT_FAIL RELIEF EXIT] {args.instrument} {side_u} hit {trigger_tag} @ {px_fmt} — flattening {len(open_rungs)} open rung(s)!")
+
+            close_side = "SELL" if side_u == "LONG" else "BUY"
+            total_close_qty = 0.0
+            realized_delta = 0.0
+
+            for r in open_rungs:
+                q = float(r.get("fill_qty") or r.get("contracts") or 0.0)
+                ep = float(r.get("fill_price") or r.get("price") or live_px)
+                pts = (live_px - ep) if side_u == "LONG" else (ep - live_px)
+                rung_pnl = (pts * mult * q) - (fee * q)
+                realized_delta += rung_pnl
+                total_close_qty += q
+
+                for boid_k in ("tp_boid", "sl_boid"):
+                    boid_val = r.get(boid_k)
+                    if boid_val:
+                        try:
+                            if broker:
+                                broker.cancel_order(boid_val)
+                            elif "fleet_dispatcher" in locals() and fleet_dispatcher:
+                                for _a in fleet_dispatcher.accounts.values():
+                                    _a["adapter"].cancel_order(boid_val)
+                        except Exception as _ce:
+                            print(f"[MT_FAIL RELIEF] ⚠️ Cancel {boid_k} L{r.get('index')}: {_ce}")
+                        r[boid_k] = None
+
+                if r.get("cycle_id"):
+                    try:
+                        data_engine.record_cycle_exit(
+                            cycle_id=r["cycle_id"],
+                            exit_px=live_px,
+                            exit_type="MT_FAIL_RELIEF_EXIT",
+                            net_pnl=rung_pnl,
+                            fee=fee * q,
+                        )
+                    except Exception:
+                        pass
+
+                r["status"] = "MT_FAIL_RELIEF_EXIT"
+                r["cap"] = 0
+                r["fill_price"] = None
+                r["fill_qty"] = 0
+                r["floating_pnl"] = 0.0
+
+            if total_close_qty > 0:
+                qty_clean = round(total_close_qty, 4) if total_close_qty % 1 != 0 else int(total_close_qty)
+                try:
+                    if broker:
+                        broker.place_market_order(close_side, qty_clean)
+                    elif "fleet_dispatcher" in locals() and fleet_dispatcher:
+                        active_accts = [a for a in fleet_dispatcher.accounts.values() if a.get("config", {}).get("enabled", True)]
+                        if len(active_accts) == 1:
+                            active_accts[0]["adapter"].place_market_order(close_side, qty_clean)
+                        elif len(active_accts) > 1:
+                            tot_b = sum(float(a["config"].get("side_risk_budget", side_budget)) for a in active_accts) or 1.0
+                            for _a in active_accts:
+                                share = float(_a["config"].get("side_risk_budget", side_budget)) / tot_b
+                                sub_q = round(total_close_qty * share, 2) if total_close_qty % 1 != 0 else max(1, int(round(total_close_qty * share)))
+                                _a["adapter"].place_market_order(close_side, sub_q)
+                except Exception as _me:
+                    print(f"[MT_FAIL RELIEF] ⚠️ Market flatten error ({close_side} {qty_clean}): {_me}")
+
+            state["realized_pnl"] = round(float(state.get("realized_pnl", 0.0)) + realized_delta, 2)
+            state["unrealized_pnl"] = round(sum(float(x.get("floating_pnl", 0.0)) for x in grid_by_idx.values() if x.get("status") == "FILLED_IN_POSITION"), 2)
+
+            alert_html = (
+                f"🛡️ <b>[MT_FAIL RELIEF EXIT] {args.instrument} ({args.tf})</b>\n"
+                f"• Trigger: <b>{trigger_tag}</b> @ <code>{px_fmt}</code>\n"
+                f"• Action: Flattened <b>{len(open_rungs)}</b> open <b>{side_u}</b> rung(s) (<code>{close_side} {qty_clean}</code>)\n"
+                f"• Net Session PnL Locked: <b>${state['realized_pnl']:+.2f}</b> (opposing side untouched)"
+            )
+            try:
+                log_telegram_message("OUT", alert_html)
+            except Exception:
+                pass
+            if bridge:
+                try:
+                    bridge.send(alert_html)
+                except Exception:
+                    pass
+            try:
+                update_telemetry({
+                    "realized_pnl": state["realized_pnl"],
+                    "unrealized_pnl": state["unrealized_pnl"],
+                    "mt_state": state.get("mt_state", {"LONG": "FRESH", "SHORT": "FRESH"}),
+                    "remaining_risk": get_live_remaining_risk(grid_by_idx, args.instrument, directive=bias_data.get("directive"), mt_state=state.get("mt_state")),
+                    "grid": list(grid_by_idx.values()),
+                })
             except Exception:
                 pass
 
@@ -1709,6 +1877,7 @@ def run_live_session(args):
                         pass
                 if state.get("status") in ("ACTIVE_QUOTING", "HARVEST_ONLY_FREEZE", "EXTENDED_KEEP_OPEN"):
                     evaluate_mt_state_machine(live_px, now)
+                    evaluate_post_mt_fail_relief_exit(live_px)
                 try:
                     data_engine.track_virtual_rung_touches(live_px, now, geom, args.instrument, is_active=is_container_active)
                     data_engine.on_market_tick(live_px, now)
