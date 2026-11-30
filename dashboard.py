@@ -2635,7 +2635,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
             _PENDING_CARDS = {}
             for opt_key, opt_title, disc, prem in profile_defs:
                 g = geom.generate_grid(
-                    profile_key=opt_key,
                             active_discount_rungs=disc,
                     active_premium_rungs=prem,
                     target_mapping=opts.get(opt_key, {}).get("target_mapping"),
