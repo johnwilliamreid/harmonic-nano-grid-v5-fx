@@ -4,7 +4,7 @@ import math
 import json
 import os
 import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from typing import Dict, Any, Callable, Optional, List
 from datetime import datetime
 
@@ -3098,6 +3098,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if self.path == "/api/telemetry":
+            if isinstance(_TELEMETRY.get("telegram_feed"), list) and len(_TELEMETRY["telegram_feed"]) > 30:
+                _TELEMETRY["telegram_feed"] = _TELEMETRY["telegram_feed"][-30:]
             _TELEMETRY["conditional_watches"] = _CONDITIONAL_QUEUE.list_watches()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -3113,7 +3115,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 def start_dashboard_server(port: int = 8090):
     try:
-        server = HTTPServer(("127.0.0.1", port), DashboardHandler)
+        server = ThreadingHTTPServer(("127.0.0.1", port), DashboardHandler)
+        server.daemon_threads = True
         t = threading.Thread(target=server.serve_forever, daemon=True)
         t.start()
         print(f"[Dashboard] 🚀 Structural Cockpit active on http://127.0.0.1:{port}")
