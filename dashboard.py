@@ -634,6 +634,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="brand-title">
       <div class="brand-dot"></div>
       <span>HARMONIC FX SOVEREIGN DESK V5</span>
+      <button onclick="openAnalyticsSummary()" style="margin-left:14px; background:rgba(234,179,8,0.16); border:1px solid rgba(234,179,8,0.45); color:#eab308; padding:4px 10px; border-radius:6px; font-size:11px; font-weight:800; cursor:pointer; letter-spacing:0.4px;">📊 ANALYTICS SUMMARY</button>
       <span style="font-weight: 400; color: var(--text-muted);">| Structural Cockpit HUD</span>
     </div>
     <div style="color: var(--text-muted); font-size: 11px; margin-top: 3px;" class="mono">
@@ -2238,6 +2239,135 @@ function openAuditorModal(selectedKey) {
 </div>
 
 <script src="/conditional.js"></script>
+<div id="analytics-summary-overlay" style="display:none; position:fixed; inset:0; z-index:9999; background:rgba(3,10,7,0.94); backdrop-filter:blur(10px); overflow-y:auto; padding:24px;">
+  <div style="max-width:1360px; margin:0 auto;">
+    <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid rgba(255,255,255,0.12); padding-bottom:14px; margin-bottom:20px;">
+      <div>
+        <div style="font-size:18px; font-weight:800; color:#fff; letter-spacing:0.5px;">📊 PERFORMANCE &amp; SESSION ATTRIBUTION SUMMARY</div>
+        <div style="font-size:12px; color:var(--text-muted); margin-top:3px;">All-Time Cumulative Economics &amp; Session-by-Session Ledger (data/nano_analytics.db)</div>
+      </div>
+      <div style="display:flex; gap:10px;">
+        <button onclick="loadAnalyticsSummary()" style="background:rgba(16,185,129,0.15); border:1px solid rgba(16,185,129,0.4); color:var(--bull); padding:7px 14px; border-radius:6px; font-size:12px; font-weight:700; cursor:pointer;">↻ Refresh</button>
+        <button onclick="closeAnalyticsSummary()" style="background:rgba(244,63,94,0.15); border:1px solid rgba(244,63,94,0.4); color:var(--bear); padding:7px 14px; border-radius:6px; font-size:12px; font-weight:700; cursor:pointer;">✕ Close</button>
+      </div>
+    </div>
+
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(185px, 1fr)); gap:12px; margin-bottom:24px;">
+      <div style="background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:14px;">
+        <div style="font-size:10.5px; color:var(--text-muted); text-transform:uppercase;">Armed Sessions</div>
+        <div id="sum-sessions" class="mono" style="font-size:22px; font-weight:800; color:#fff; margin-top:4px;">0</div>
+      </div>
+      <div style="background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:14px;">
+        <div style="font-size:10.5px; color:var(--text-muted); text-transform:uppercase;">Completed Cycles (H / S)</div>
+        <div id="sum-cycles" class="mono" style="font-size:22px; font-weight:800; color:#fff; margin-top:4px;">0 (0 / 0)</div>
+      </div>
+      <div style="background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:14px;">
+        <div style="font-size:10.5px; color:var(--text-muted); text-transform:uppercase;">Overall Win Rate</div>
+        <div id="sum-winrate" class="mono" style="font-size:22px; font-weight:800; color:var(--accent); margin-top:4px;">0.0%</div>
+      </div>
+      <div style="background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:14px;">
+        <div style="font-size:10.5px; color:var(--text-muted); text-transform:uppercase;">Total RT Fees / Swap</div>
+        <div id="sum-fees" class="mono" style="font-size:22px; font-weight:800; color:var(--warn); margin-top:4px;">$0.00</div>
+      </div>
+      <div style="background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:14px;">
+        <div style="font-size:10.5px; color:var(--text-muted); text-transform:uppercase;">Cumulative Regime Alpha</div>
+        <div id="sum-alpha" class="mono" style="font-size:22px; font-weight:800; color:var(--bull); margin-top:4px;">+$0.00</div>
+      </div>
+      <div style="background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:8px; padding:14px;">
+        <div style="font-size:10.5px; color:var(--text-muted); text-transform:uppercase;">Total Realized Net P&amp;L</div>
+        <div id="sum-netpnl" class="mono" style="font-size:22px; font-weight:800; color:var(--bull); margin-top:4px;">+$0.00</div>
+      </div>
+    </div>
+
+    <div style="font-size:13px; font-weight:800; color:var(--accent); letter-spacing:0.5px; margin-bottom:10px;">
+      📋 SESSION-BY-SESSION PERFORMANCE LEDGER
+    </div>
+    <div style="background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.08); border-radius:8px; overflow-x:auto;">
+      <table style="width:100%; border-collapse:collapse; font-size:12px;">
+        <thead>
+          <tr style="background:rgba(255,255,255,0.04); color:var(--text-muted); text-align:left; border-bottom:1px solid rgba(255,255,255,0.1);">
+            <th style="padding:10px;">SESSION ID</th>
+            <th style="padding:10px;">STARTED</th>
+            <th style="padding:10px;">ASSET / TF</th>
+            <th style="padding:10px;">CONTAINER</th>
+            <th style="padding:10px;">PROFILE / POSTURE</th>
+            <th style="padding:10px; text-align:center;">ADVISORY</th>
+            <th style="padding:10px; text-align:center;">CYCLES (H/S)</th>
+            <th style="padding:10px; text-align:right;">WIN %</th>
+            <th style="padding:10px; text-align:right;">FEES</th>
+            <th style="padding:10px; text-align:right;">REGIME ALPHA</th>
+            <th style="padding:10px; text-align:right;">SESSION NET P&amp;L</th>
+          </tr>
+        </thead>
+        <tbody id="sum-sessions-tbody">
+          <tr><td colspan="11" style="padding:16px; text-align:center; color:var(--text-muted);">Loading session performance...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+<script>
+function openAnalyticsSummary() {
+  const el = document.getElementById('analytics-summary-overlay');
+  if (el) { el.style.display = 'block'; loadAnalyticsSummary(); }
+}
+function closeAnalyticsSummary() {
+  const el = document.getElementById('analytics-summary-overlay');
+  if (el) { el.style.display = 'none'; }
+}
+async function loadAnalyticsSummary() {
+  try {
+    const res = await fetch('/api/analytics_summary');
+    const data = await res.json();
+    const s = data.summary || {};
+    document.getElementById('sum-sessions').textContent = s.sessions ?? 0;
+    document.getElementById('sum-cycles').textContent = `${s.cycles ?? 0} (${s.harvests ?? 0}H / ${s.stops ?? 0}S)`;
+    document.getElementById('sum-winrate').textContent = `${Number(s.win_pct || 0).toFixed(1)}%`;
+    document.getElementById('sum-fees').textContent = `$${Number(s.fees || 0).toFixed(2)}`;
+
+    const alpha = Number(s.regime_alpha || 0);
+    const alphaEl = document.getElementById('sum-alpha');
+    alphaEl.textContent = `${alpha >= 0 ? '+' : '-'}$${Math.abs(alpha).toFixed(2)}`;
+    alphaEl.style.color = alpha >= 0 ? 'var(--bull)' : 'var(--bear)';
+
+    const net = Number(s.net_pnl || 0);
+    const netEl = document.getElementById('sum-netpnl');
+    netEl.textContent = `${net >= 0 ? '+' : '-'}$${Math.abs(net).toFixed(2)}`;
+    netEl.style.color = net >= 0 ? 'var(--bull)' : 'var(--bear)';
+
+    const tbody = document.getElementById('sum-sessions-tbody');
+    const rows = data.sessions_list || [];
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="11" style="padding:16px; text-align:center; color:var(--text-muted);">No armed sessions recorded in data/nano_analytics.db yet.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(r => {
+      const pnl = Number(r.net_pnl || 0);
+      const rAlpha = Number(r.regime_alpha || 0);
+      const pCol = pnl >= 0 ? 'var(--bull)' : 'var(--bear)';
+      const aCol = rAlpha >= 0 ? 'var(--bull)' : 'var(--bear)';
+      const advStr = r.advisory_score != null ? `${Number(r.advisory_score).toFixed(1)} (${r.advisory_tier})` : (r.advisory_tier || '--');
+      const dec = (typeof pxDec === 'function' && r.instrument) ? pxDec(r.instrument) : 5;
+      const rngStr = (r.range_low != null && r.range_high != null) ? `${Number(r.range_low).toFixed(dec)} — ${Number(r.range_high).toFixed(dec)}` : '--';
+      return `<tr style="border-bottom:1px solid rgba(255,255,255,0.06);">
+        <td class="mono" style="padding:9px 10px; font-weight:700; color:#fff;">${r.session_uid}</td>
+        <td class="mono" style="padding:9px 10px; color:var(--text-muted);">${r.started_at || '--'}</td>
+        <td class="mono" style="padding:9px 10px;">${r.instrument || '--'} (${r.timeframe || '--'})</td>
+        <td class="mono" style="padding:9px 10px;">${rngStr}</td>
+        <td class="mono" style="padding:9px 10px;">${r.profile_name || '--'} &bull; ${r.posture || '--'}</td>
+        <td class="mono" style="padding:9px 10px; text-align:center; color:var(--accent);">${advStr}</td>
+        <td class="mono" style="padding:9px 10px; text-align:center;">${r.cycles} (${r.harvests}H / ${r.stops}S)</td>
+        <td class="mono" style="padding:9px 10px; text-align:right;">${Number(r.win_pct || 0).toFixed(1)}%</td>
+        <td class="mono" style="padding:9px 10px; text-align:right; color:var(--warn);">$${Number(r.fees || 0).toFixed(2)}</td>
+        <td class="mono" style="padding:9px 10px; text-align:right; color:${aCol};">${rAlpha >= 0 ? '+' : '-'}$${Math.abs(rAlpha).toFixed(2)}</td>
+        <td class="mono" style="padding:9px 10px; text-align:right; color:${pCol}; font-weight:800;">${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}</td>
+      </tr>`;
+    }).join('');
+  } catch (err) {
+    console.error('[Analytics Summary]', err);
+  }
+}
+</script>
 </body>
 </html>
 """
@@ -2841,6 +2971,119 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if self.path == "/api/analytics_summary":
+            import sqlite3, os
+            db_path = "data/nano_analytics.db"
+            payload = {
+                "summary": {"sessions": 0, "cycles": 0, "harvests": 0, "stops": 0, "win_pct": 0.0, "fees": 0.0, "regime_alpha": 0.0, "net_pnl": 0.0},
+                "sessions_list": []
+            }
+            if os.path.exists(db_path):
+                try:
+                    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                    conn.row_factory = sqlite3.Row
+                    cur = conn.cursor()
+
+                    tot = cur.execute("""
+                        SELECT
+                            COUNT(*) AS cycles,
+                            COALESCE(SUM(CASE WHEN exit_type = 'TP_HARVEST' THEN 1 ELSE 0 END), 0) AS harvests,
+                            COALESCE(SUM(CASE WHEN exit_type = 'SL_STOP' THEN 1 ELSE 0 END), 0) AS stops,
+                            ROUND(COALESCE(SUM(CASE WHEN net_pnl > 0 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 0.0), 1) AS win_pct,
+                            ROUND(COALESCE(SUM(fee), 0.0), 2) AS fees,
+                            ROUND(COALESCE(SUM(net_pnl), 0.0), 2) AS net_pnl
+                        FROM level_cycles
+                        WHERE exit_type IS NOT NULL
+                    """).fetchone()
+
+                    sess_rows = cur.execute("""
+                        SELECT
+                            s.session_uid,
+                            datetime(s.created_at, 'unixepoch', 'localtime') AS started_at,
+                            s.instrument,
+                            s.timeframe,
+                            s.range_low,
+                            s.range_high,
+                            s.profile_name,
+                            s.posture,
+                            s.advisory_score,
+                            COALESCE(s.advisory_tier, 'UNSCORED') AS advisory_tier,
+                            COUNT(c.cycle_id) AS cycles,
+                            COALESCE(SUM(CASE WHEN c.exit_type = 'TP_HARVEST' THEN 1 ELSE 0 END), 0) AS harvests,
+                            COALESCE(SUM(CASE WHEN c.exit_type = 'SL_STOP' THEN 1 ELSE 0 END), 0) AS stops,
+                            ROUND(COALESCE(SUM(CASE WHEN c.net_pnl > 0 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(c.cycle_id), 0), 0.0), 1) AS win_pct,
+                            ROUND(COALESCE(SUM(c.fee), 0.0), 2) AS fees,
+                            ROUND(COALESCE(SUM(c.net_pnl), 0.0), 2) AS net_pnl,
+                            ROUND(COALESCE((
+                                SELECT ca.regime_alpha_usd
+                                FROM comparative_attribution ca
+                                WHERE ca.session_uid = s.session_uid
+                                ORDER BY ca.id DESC LIMIT 1
+                            ), 0.0), 2) AS regime_alpha
+                        FROM analytics_sessions s
+                        LEFT JOIN level_cycles c ON c.session_uid = s.session_uid AND c.exit_type IS NOT NULL
+                        GROUP BY s.session_uid
+                        ORDER BY s.created_at DESC
+                    """).fetchall()
+
+                    sessions_list = [dict(r) for r in sess_rows]
+
+                    legacy = cur.execute("""
+                        SELECT
+                            COUNT(*) AS cycles,
+                            COALESCE(SUM(CASE WHEN exit_type = 'TP_HARVEST' THEN 1 ELSE 0 END), 0) AS harvests,
+                            COALESCE(SUM(CASE WHEN exit_type = 'SL_STOP' THEN 1 ELSE 0 END), 0) AS stops,
+                            ROUND(COALESCE(SUM(CASE WHEN net_pnl > 0 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0), 0.0), 1) AS win_pct,
+                            ROUND(COALESCE(SUM(fee), 0.0), 2) AS fees,
+                            ROUND(COALESCE(SUM(net_pnl), 0.0), 2) AS net_pnl
+                        FROM level_cycles
+                        WHERE exit_type IS NOT NULL AND (session_uid IS NULL OR session_uid = '')
+                    """).fetchone()
+
+                    if legacy and legacy["cycles"] > 0:
+                        sessions_list.append({
+                            "session_uid": "UNASSIGNED / LEGACY",
+                            "started_at": "--",
+                            "instrument": "MULTI",
+                            "timeframe": "--",
+                            "range_low": None,
+                            "range_high": None,
+                            "profile_name": "LEGACY_FX",
+                            "posture": "--",
+                            "advisory_score": None,
+                            "advisory_tier": "PRE-HOOK",
+                            "cycles": legacy["cycles"],
+                            "harvests": legacy["harvests"],
+                            "stops": legacy["stops"],
+                            "win_pct": legacy["win_pct"],
+                            "fees": legacy["fees"],
+                            "net_pnl": legacy["net_pnl"],
+                            "regime_alpha": 0.0
+                        })
+
+                    total_alpha = round(sum(float(r.get("regime_alpha") or 0.0) for r in sessions_list), 2)
+                    payload["sessions_list"] = sessions_list
+                    payload["summary"] = {
+                        "sessions": len(sess_rows),
+                        "cycles": tot["cycles"] if tot else 0,
+                        "harvests": tot["harvests"] if tot else 0,
+                        "stops": tot["stops"] if tot else 0,
+                        "win_pct": float(tot["win_pct"] or 0.0) if tot else 0.0,
+                        "fees": float(tot["fees"] or 0.0) if tot else 0.0,
+                        "regime_alpha": total_alpha,
+                        "net_pnl": float(tot["net_pnl"] or 0.0) if tot else 0.0,
+                    }
+                    conn.close()
+                except Exception as e:
+                    payload["error"] = str(e)
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode("utf-8"))
+            return
+
         if self.path == "/conditional.js":
             self.send_response(200)
             self.send_header("Content-Type", "application/javascript")
