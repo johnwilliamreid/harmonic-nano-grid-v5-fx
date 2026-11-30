@@ -296,15 +296,6 @@ class HarmonicGridGeometry:
             wl_d = abs(f_low - b_low) / self.s_step if self.s_step > 0 else 0.0
 
             if is_m4:
-                if 3.0 <= wl_d <= 5.5:
-                    leash = 0.50 * self.s_step
-                    cand_mt3 = min(raw_prices[3] + leash, max(raw_prices[3] - leash, mt_low))
-                    prices[3] = round_entry(cand_mt3, "LONG", self.tick_size)
-                    snap_reason[3] = "M4 Leash MT (0.50 step)"
-                    cand_f5 = min(raw_prices[5] + leash, max(raw_prices[5] - leash, f_low))
-                    if cand_f5 < raw_prices[8] - self.tick_size:
-                        prices[5] = round_entry(cand_f5, "LONG", self.tick_size)
-                        snap_reason[5] = "M4 Leash Front (0.50 step)"
                 snap_roles[3] = "BREAKER_MT"
                 snap_roles[5] = "BREAKER_FRONT"
                 snap_roles[2] = "SWEEP_WICK"
@@ -346,15 +337,6 @@ class HarmonicGridGeometry:
             wl_s = abs(b_high - f_high) / self.s_step if self.s_step > 0 else 0.0
 
             if is_m4:
-                if 3.0 <= wl_s <= 5.5:
-                    leash = 0.50 * self.s_step
-                    cand_mt13 = max(raw_prices[13] - leash, min(raw_prices[13] + leash, mt_high))
-                    prices[13] = round_entry(cand_mt13, "SHORT", self.tick_size)
-                    snap_reason[13] = "M4 Leash MT (0.50 step)"
-                    cand_f11 = max(raw_prices[11] - leash, min(raw_prices[11] + leash, f_high))
-                    if cand_f11 > raw_prices[8] + self.tick_size:
-                        prices[11] = round_entry(cand_f11, "SHORT", self.tick_size)
-                        snap_reason[11] = "M4 Leash Front (0.50 step)"
                 snap_roles[13] = "PREM_BREAKER_MT"
                 snap_roles[11] = "PREM_BREAKER_FRONT"
                 snap_roles[14] = "PREM_SWEEP_WICK"
