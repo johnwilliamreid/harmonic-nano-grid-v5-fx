@@ -747,11 +747,6 @@ def run_live_session(args):
         if abs(live_px - s_mt) <= (0.15 * geom.s_step):
             cur_bar["touched_s_mt"] = True
 
-        hard_buf = 0.50 * geom.s_step
-        if live_px < (d_mt - hard_buf):
-            trigger_side_mt_fail("LONG", "INTRABAR_MT_FAIL", live_px, d_mt)
-        if live_px > (s_mt + hard_buf):
-            trigger_side_mt_fail("SHORT", "INTRABAR_MT_FAIL", live_px, s_mt)
 
         if state.get("m5_trailing_dd", False):
             if state.get("mt_state", {}).get("LONG") == "MT_HELD":
