@@ -2635,7 +2635,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             _PENDING_CARDS = {}
             for opt_key, opt_title, disc, prem in profile_defs:
                 g = geom.generate_grid(
-                    active_discount_rungs=disc,
+                    profile_key=opt_key,
+                            active_discount_rungs=disc,
                     active_premium_rungs=prem,
                     target_mapping=opts.get(opt_key, {}).get("target_mapping"),
                     brk_low_back=db, brk_low_front=df,
@@ -2698,6 +2699,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             r_side_budget=a_bud, instrument=a_inst
                         )
                         a_g = a_geom.generate_grid(
+                            profile_key=opt_key,
                             active_discount_rungs=disc,
                             active_premium_rungs=prem,
                             target_mapping=opts.get(opt_key, {}).get("target_mapping"),
