@@ -1207,7 +1207,7 @@ function autoFillBreakers() {
 
 async function submitNewRange() {
   saveFormValues();
-  const instrument = (window._LAST_TELEMETRY?.instrument || document.getElementById('inp-instrument')?.value || '').toUpperCase();
+  const instrument = (document.getElementById('inp-instrument')?.value || window._LAST_TELEMETRY?.instrument || '').toUpperCase();
   const low = parseFloat(document.getElementById('inp-low').value);
   const high = parseFloat(document.getElementById('inp-high').value);
   const tf = document.getElementById('inp-tf').value;
