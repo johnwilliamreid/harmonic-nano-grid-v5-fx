@@ -2675,7 +2675,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if active_accts:
                 ib_accts = [a for a in active_accts if "IRONBEAM" in str(a.get("id", "")).upper() or "DEMO" in str(a.get("venue", "")).upper()]
                 primary_acct = ib_accts[0] if ib_accts else active_accts[0]
-                instrument = primary_acct.get("instrument") or data.get("instrument", _TELEMETRY.get("instrument", "MNQ"))
+                instrument = str(data.get("instrument") or primary_acct.get("instrument") or _TELEMETRY.get("instrument", "MNQ")).strip().upper()
                 risk = float(primary_acct.get("budget") or primary_acct.get("side_risk_budget") or data.get("risk", 200.0))
             else:
                 instrument = data.get("instrument", _TELEMETRY.get("instrument", "MNQ"))
@@ -2711,6 +2711,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 instrument=instrument
             )
 
+            if getattr(geom, "s_step", 0.0) <= 0:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "error": f"Range span rounds to 0 ticks for {instrument} (tick_size={geom.tick_size}). Select the matching Asset first."}).encode("utf-8"))
+                return
             proposal = geom.generate_proposal_package(
                 brk_low_front=df,
                 brk_low_back=db,

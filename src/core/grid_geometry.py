@@ -99,7 +99,7 @@ class HarmonicGridGeometry:
         return round_to_tick(snapped_price, self.tick_size)
 
     def diagnose_breaker(self, p1: Optional[float], p2: Optional[float], side: str = "LONG") -> Dict[str, Any]:
-        if p1 is not None and p2 is not None:
+        if p1 is not None and p2 is not None and getattr(self, "s_step", 0.0) > 0:
             width_pts = abs(float(p1) - float(p2))
             width_L = round(width_pts / self.s_step, 2)
             if side == "LONG":
